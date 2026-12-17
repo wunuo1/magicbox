@@ -1,0 +1,94 @@
+#!/bin/bash
+# hobot_llamacpp 依赖 /opt/tros 自带的 libllama（旧 API，含 llama_apply_adapter_cvec）。
+# 工作区 install/qwen_llm/lib 里有同名的 libllama（新版 llama.cpp），会先被动态链接器选中，
+# 导致启动时报 "undefined symbol: llama_apply_adapter_cvec"。这里把 /opt/tros 的库路径提到最前。
+export LD_LIBRARY_PATH="/opt/tros/humble/lib/aarch64-linux-gnu:${LD_LIBRARY_PATH}"
+
+# VLM_WAIT_IMAGE：等相机把这一帧存成 JPEG 再加载（feed_type=0 是启动时读本地图片）
+if [ -n "$VLM_WAIT_IMAGE" ]; then
+  waited=0
+  while [ ! -s "$VLM_WAIT_IMAGE" ]; do
+    sleep 0.2
+    waited=$((waited + 1))
+    if [ "$waited" -gt 300 ]; then
+      echo "[vlm] 等待画面文件超时: $VLM_WAIT_IMAGE" >&2
+      exit 1
+    fi
+  done
+  echo "[vlm] 画面就绪，开始加载视觉模型: $VLM_WAIT_IMAGE"
+fi
+
+# hobot_llamacpp 逐 token 输出，一个汉字可能被拆成好几次 write。
+# ros2 launch 的屏幕输出按行做 UTF-8 解码，遇到半个汉字会把整段变成 �。
+# 这里用一个增量解码器把两半拼回完整的汉字，同时过滤掉模型加载时的几百行
+# print_info/llama_model_loader 噪声，日志页只留下真正有用的内容。
+#
+# 另外做三件事（给「对话」服务用）：
+#   1. 生成结束时打印 __VLM_DONE__，上层据此判断这一轮回答结束；
+#   2. 节点会把同一段回答打印两遍，这里把重复的整行丢掉；
+#   3. 去掉行尾的 </s>、<|im_end|> 之类的特殊 token。
+/opt/tros/humble/lib/hobot_llamacpp/hobot_llamacpp "$@" 2>&1 | python3 -u -c '
+import codecs
+import sys
+
+NOISE = (
+    # InternVL(model_type=0) 启动时会把所有参数和 DNN/HBRT 版本号打一遍，全是噪声
+    "feed_type(", "is_shared_mem_sub:", "model_type(", "llm_threads:",
+    "llm_model_name:", "model_file_name:", "cute_words:", "user_prompt:",
+    "system_prompt:", "pre_infer:", "ai_msg_pub_topic_name:",
+    "text_msg_pub_topic_name:", "ros_img_sub_topic_name:",
+    "ros_string_sub_topic_name:", "image:", "[BPU_PLAT]", "[HBRT]",
+    "[DNN]", "[A][DNN]", "build:", "load:", "main:",
+    "print_info:", "print_meta:", "llama_model_loader:", "llama_model_load:",
+    "llama_init_from_model:", "llama_kv_cache_init:", "llama_context:",
+    "llama_kv_cache_unified:", "load_tensors:", "llama_model_quantize:",
+    "ggml_", "sched_reserve:", "llama_perf_sampler", "llama_perf_context:",
+    "<|vision_start|>", "<|vision_end|>", "<|im_start|>", "<|im_end|>",
+)
+SPECIAL = ("</s>", "<|im_end|>", "<|vision_end|>", "<|endoftext|>", "<end_of_utterance>")
+
+dec = codecs.getincrementaldecoder("utf-8")("replace")
+out = sys.stdout
+buf = ""
+last_emit = None
+
+
+def clean(line):
+    s = line.strip()
+    for tok in SPECIAL:
+        if s.endswith(tok):
+            s = s[: -len(tok)].rstrip()
+    return s
+
+
+def emit(line):
+    global last_emit
+    s = line.strip()
+    if not s or s.startswith(NOISE) or set(s) == {"."}:
+        return
+    if s.startswith("llama_perf_context_print"):
+        # 每轮回答结束都会打这行（常驻引擎一轮打一次），逐轮通知上层
+        out.write("__VLM_DONE__\n")
+        out.flush()
+        last_emit = None
+        return
+    s = clean(s)
+    if not s or s == last_emit:      # 节点会把整段回答打印两遍
+        return
+    last_emit = s
+    out.write(s + "\n")
+    out.flush()
+
+
+while True:
+    chunk = sys.stdin.buffer.read1(4096)
+    if not chunk:
+        break
+    buf += dec.decode(chunk)
+    while "\n" in buf:
+        line, buf = buf.split("\n", 1)
+        emit(line)
+buf += dec.decode(b"", final=True)
+if buf.strip():
+    emit(buf)
+'

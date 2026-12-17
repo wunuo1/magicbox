@@ -1,0 +1,302 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Gesture Fruit Ninja</title>
+  <style>
+    html, body { margin: 0; height: 100%; overflow: hidden; background: #111827; color: #e5e7eb; font-family: Arial, sans-serif; }
+    .wrap { display: grid; place-items: center; height: 100%; gap: 10px; }
+    canvas { display: block; box-sizing: border-box; image-rendering: pixelated; border: 4px solid #374151; background: #020617; }
+    .hud, .howto { width: 100%; max-width: 980px; box-sizing: border-box; }
+    .hud { flex: 0 0 auto; width: 100%; max-width: 980px; box-sizing: border-box;
+           display: flex; justify-content: space-between; gap: 12px;
+           font-size: clamp(10px, 1.5vh, 14px);
+           white-space: nowrap; overflow: hidden; }
+    .howto { flex: 0 0 auto; width: 100%; max-width: 980px; box-sizing: border-box;
+             padding: clamp(4px, 1vh, 12px) clamp(6px, 1.4vh, 14px); border: 1px solid #475569; border-radius: 12px; background: rgba(15, 23, 42, 0.86); color: #dbeafe; line-height: 1.45; font-size: clamp(10px, 1.45vh, 14px); }
+    .howto strong { color: #facc15; }
+    .ok { color: #86efac; }
+    .bad { color: #fca5a5; }
+
+    /* 自适应：整页铺满可视区，永远不出滚动条 */
+    .stage { flex: 1 1 auto; min-height: 0; width: 100%; display: flex;
+             align-items: center; justify-content: center; }
+    .wrap { height: 100%; box-sizing: border-box; display: flex; flex-direction: column;
+            align-items: center; justify-content: center;
+            padding: clamp(4px, 1.2vh, 12px); gap: clamp(4px, 1.1vh, 10px); }
+    @media (max-height: 520px) { .howto { display: none; } }
+    @media (max-height: 380px) { .hud { display: none; } }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="hud">
+      <div>手势: <span id="gesture">等待...</span> | 分数: <span id="score">0</span> | 连击: <span id="combo">0</span> | 生命: <span id="lives">10</span></div>
+      <div id="status" class="bad"></div>
+    </div>
+    <div class="howto">
+      <strong>怎么玩：</strong>系统只取面积最大的那只手，使用它的手框中心点作为刀尖位置。移动手穿过水果即可切开得分；三连击会奖励 1 条生命。漏掉水果扣 1 条生命，切到炸弹扣 2 条生命。初始 10 条生命，生命归零才失败，失败后不会自动重开，必须做 Okay 手势重新开启闯关。摄像头输入已做左右镜像校正，没有摄像头时可用鼠标移动测试刀尖。
+    </div>
+    <div class="stage">
+      <canvas id="game" width="420" height="620"></canvas>
+    </div>
+  </div>
+<script>
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+
+/* 画布按可用空间等比铺满（窗口/iframe 缩放都跟着变，且不改画布内部分辨率） */
+(function fitCanvas() {
+  const box = canvas.parentElement;
+  function apply() {
+    const ar = canvas.width / canvas.height;
+    const aw = box.clientWidth, ah = box.clientHeight;
+    if (!aw || !ah) return;
+    let w = aw, h = w / ar;
+    if (h > ah) { h = ah; w = h * ar; }
+    canvas.style.width = Math.max(40, Math.floor(w)) + 'px';
+    canvas.style.height = Math.max(40, Math.floor(h)) + 'px';
+  }
+  addEventListener('resize', apply);
+  if (window.ResizeObserver) new ResizeObserver(apply).observe(box);
+  apply();
+})();
+const gestureEl = document.getElementById('gesture');
+const scoreEl = document.getElementById('score');
+const comboEl = document.getElementById('combo');
+const statusEl = document.getElementById('status');
+const livesEl = document.getElementById('lives');
+const W = canvas.width;
+const H = canvas.height;
+
+let blade = { x: W / 2, y: H / 2, px: W / 2, py: H / 2, active: false };
+let objects = [];
+let particles = [];
+let frame = 0;
+let score = 0;
+let combo = 0;
+let lastSliceAt = 0;
+let lives = 5;
+let gameOver = false;
+let imgSpace = { w: 640, h: 480 };
+
+const fruits = [
+  { name: 'apple', color: '#ef4444', inner: '#fecaca' },
+  { name: 'orange', color: '#f97316', inner: '#fed7aa' },
+  { name: 'watermelon', color: '#22c55e', inner: '#fb7185' },
+  { name: 'banana', color: '#eab308', inner: '#fef3c7' }
+];
+
+function resetGame() {
+  objects = [];
+  particles = [];
+  frame = 0;
+  score = 0;
+  combo = 0;
+  lives = 10;
+  gameOver = false;
+  scoreEl.textContent = score;
+  comboEl.textContent = combo;
+  livesEl.textContent = lives;
+}
+
+function loseLife(amount, x, y, color) {
+  if (gameOver) return;
+  lives = Math.max(0, lives - amount);
+  combo = 0;
+  livesEl.textContent = lives;
+  comboEl.textContent = combo;
+  burst(x, y, color, 18 + amount * 6);
+  if (lives <= 0) gameOver = true;
+}
+
+function spawnObject() {
+  if (gameOver) return;
+  const isBomb = Math.random() < 0.14;
+  const fruit = fruits[Math.floor(Math.random() * fruits.length)];
+  objects.push({
+    x: 40 + Math.random() * (W - 80),
+    y: H + 30,
+    vx: -1.8 + Math.random() * 3.6,
+    vy: -9.8 - Math.random() * 4.0,
+    g: 0.18,
+    r: isBomb ? 18 : 16 + Math.random() * 10,
+    spin: Math.random() * Math.PI,
+    kind: isBomb ? 'bomb' : 'fruit',
+    fruit,
+    sliced: false
+  });
+}
+
+function distToSegment(px, py, ax, ay, bx, by) {
+  const dx = bx - ax;
+  const dy = by - ay;
+  const len2 = dx * dx + dy * dy;
+  const t = len2 ? Math.max(0, Math.min(1, ((px - ax) * dx + (py - ay) * dy) / len2)) : 0;
+  const x = ax + t * dx;
+  const y = ay + t * dy;
+  return Math.hypot(px - x, py - y);
+}
+
+function sliceObject(o) {
+  o.sliced = true;
+  if (o.kind === 'bomb') {
+    score = Math.max(0, score - 2);
+    loseLife(2, o.x, o.y, '#f43f5e');
+  } else {
+    const now = performance.now();
+    combo = now - lastSliceAt < 700 ? combo + 1 : 1;
+    lastSliceAt = now;
+    score += 1 + Math.floor(combo / 3);
+    if (combo > 0 && combo % 3 === 0) {
+      lives += 1;
+      livesEl.textContent = lives;
+      burst(o.x, o.y, '#86efac', 26);
+    }
+    burst(o.x, o.y, o.fruit.color, 18);
+  }
+  scoreEl.textContent = score;
+  comboEl.textContent = combo;
+}
+
+function burst(x, y, color, n) {
+  for (let i = 0; i < n; i++) {
+    particles.push({ x, y, vx: -4 + Math.random() * 8, vy: -4 + Math.random() * 8, life: 30 + Math.random() * 20, color });
+  }
+}
+
+function update() {
+  frame++;
+  if (!gameOver && frame % 38 === 0) spawnObject();
+  for (const o of objects) {
+    o.x += o.vx;
+    o.y += o.vy;
+    o.vy += o.g;
+    o.spin += 0.08;
+    if (!gameOver && !o.sliced && blade.active && distToSegment(o.x, o.y, blade.px, blade.py, blade.x, blade.y) < o.r + 8) {
+      sliceObject(o);
+    }
+    if (!gameOver && !o.sliced && o.kind === 'fruit' && o.y >= H + 60) {
+      o.sliced = true;
+      loseLife(1, o.x, H - 20, '#facc15');
+    }
+  }
+  objects = objects.filter(o => !o.sliced && o.y < H + 70 && o.x > -70 && o.x < W + 70);
+  for (const p of particles) {
+    p.x += p.vx;
+    p.y += p.vy;
+    p.vy += 0.08;
+    p.life--;
+  }
+  particles = particles.filter(p => p.life > 0);
+}
+
+function rect(x, y, w, h, color) {
+  ctx.fillStyle = color;
+  ctx.fillRect(Math.round(x), Math.round(y), Math.round(w), Math.round(h));
+}
+
+function drawObject(o) {
+  ctx.save();
+  ctx.translate(o.x, o.y);
+  ctx.rotate(o.spin);
+  if (o.kind === 'bomb') {
+    rect(-o.r, -o.r, o.r * 2, o.r * 2, '#111827');
+    rect(-o.r + 4, -o.r + 4, 8, 8, '#64748b');
+    rect(o.r - 4, -o.r - 9, 5, 12, '#facc15');
+  } else {
+    rect(-o.r, -o.r, o.r * 2, o.r * 2, o.fruit.color);
+    rect(-o.r / 2, -o.r / 2, o.r, o.r, o.fruit.inner);
+    rect(2, -o.r - 6, 5, 8, '#166534');
+  }
+  ctx.restore();
+}
+
+function draw() {
+  rect(0, 0, W, H, '#020617');
+  for (let i = 0; i < 80; i++) {
+    const x = (i * 53 + frame * 0.4) % W;
+    const y = (i * 97) % H;
+    rect(x, y, 2, 2, '#1e293b');
+  }
+  for (const o of objects) drawObject(o);
+  for (const p of particles) rect(p.x, p.y, 4, 4, p.color);
+  if (blade.active) {
+    ctx.strokeStyle = '#f8fafc';
+    ctx.lineWidth = 5;
+    ctx.beginPath();
+    ctx.moveTo(blade.px, blade.py);
+    ctx.lineTo(blade.x, blade.y);
+    ctx.stroke();
+    rect(blade.x - 8, blade.y - 8, 16, 16, '#38bdf8');
+  }
+  if (gameOver) {
+    ctx.fillStyle = 'rgba(2, 6, 23, 0.78)';
+    ctx.fillRect(0, 0, W, H);
+    ctx.fillStyle = '#f8fafc';
+    ctx.font = '28px monospace';
+    ctx.textAlign = 'center';
+    ctx.fillText('闯关失败', W / 2, H / 2 - 14);
+    ctx.font = '14px monospace';
+    ctx.fillText('生命归零了，请做 Okay 手势重新开始', W / 2, H / 2 + 18);
+  }
+}
+
+function loop() {
+  update();
+  draw();
+  blade.px += (blade.x - blade.px) * 0.65;
+  blade.py += (blade.y - blade.py) * 0.65;
+  requestAnimationFrame(loop);
+}
+
+function updateBladeFromCenter(center) {
+  if (!center) return;
+  imgSpace.w = Math.max(imgSpace.w, center.x + center.width / 2);
+  imgSpace.h = Math.max(imgSpace.h, center.y + center.height / 2);
+  blade.px = blade.x;
+  blade.py = blade.y;
+  const mirroredX = W - (center.x / imgSpace.w * W);
+  blade.x = Math.max(0, Math.min(W, mirroredX));
+  blade.y = Math.max(0, Math.min(H, center.y / imgSpace.h * H));
+  blade.active = true;
+}
+
+function connectWs() {
+  const wsUrl = `ws://${location.hostname}:8765`;
+  const ws = new WebSocket(wsUrl);
+  ws.onopen = () => { statusEl.textContent = ''; statusEl.className = 'ok'; };
+  ws.onclose = () => { statusEl.textContent = ''; statusEl.className = 'bad'; setTimeout(connectWs, 1000); };
+  ws.onerror = () => ws.close();
+  ws.onmessage = ev => {
+    const data = JSON.parse(ev.data);
+    if (data.type !== 'gesture') return;
+    gestureEl.textContent = `${data.name} 最大手面积 ${data.hand_area || 0}`;
+    if (gameOver) {
+      if (data.name === 'Okay') {
+        resetGame();
+      } else {
+        return;
+      }
+    }
+    updateBladeFromCenter(data.hand_center);
+  };
+}
+
+canvas.addEventListener('pointermove', ev => {
+  if (gameOver) return;
+  const r = canvas.getBoundingClientRect();
+  blade.px = blade.x;
+  blade.py = blade.y;
+  blade.x = (ev.clientX - r.left) / r.width * W;
+  blade.y = (ev.clientY - r.top) / r.height * H;
+  blade.active = true;
+});
+
+resetGame();
+connectWs();
+loop();
+</script>
+</body>
+</html>

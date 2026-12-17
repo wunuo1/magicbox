@@ -1,0 +1,23 @@
+[Unit]
+Description=MagicBox startup and button controller
+After=local-fs.target network.target sound.target hobot-audio.service
+Wants=network.target sound.target
+RequiresMountsFor=/userdata/magicbox
+StartLimitIntervalSec=180
+StartLimitBurst=3
+
+[Service]
+Type=exec
+User=root
+WorkingDirectory=/userdata/magicbox
+ExecStart=/bin/bash /userdata/magicbox/launch/start.sh
+Restart=on-failure
+RestartSec=10
+KillMode=control-group
+KillSignal=SIGTERM
+TimeoutStopSec=20
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

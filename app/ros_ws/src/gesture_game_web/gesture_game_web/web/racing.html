@@ -1,0 +1,214 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Gesture Pixel Racer</title>
+  <style>
+    html, body { margin: 0; height: 100%; overflow: hidden; background: #111827; color: #e5e7eb; font-family: Arial, sans-serif; }
+    .wrap { display: grid; place-items: center; height: 100%; gap: 10px; }
+    canvas { display: block; box-sizing: border-box; image-rendering: pixelated; border: 4px solid #374151; background: #1f2937; }
+    .hud { flex: 0 0 auto; width: 100%; max-width: 980px; box-sizing: border-box;
+           display: flex; justify-content: space-between; gap: 12px;
+           font-size: clamp(10px, 1.5vh, 14px);
+           white-space: nowrap; overflow: hidden; }
+    .ok { color: #86efac; }
+    .bad { color: #fca5a5; }
+    kbd { background: #1f2937; border: 1px solid #4b5563; border-radius: 4px; padding: 2px 6px; }
+    .howto { flex: 0 0 auto; width: 100%; max-width: 980px; box-sizing: border-box;
+             padding: clamp(4px, 1vh, 12px) clamp(6px, 1.4vh, 14px); border: 1px solid #475569; border-radius: 12px; background: rgba(15, 23, 42, 0.86); color: #dbeafe; line-height: 1.45; font-size: clamp(10px, 1.45vh, 14px); }
+    .howto strong { color: #facc15; }
+
+    /* 自适应：整页铺满可视区，永远不出滚动条 */
+    .stage { flex: 1 1 auto; min-height: 0; width: 100%; display: flex;
+             align-items: center; justify-content: center; }
+    .wrap { height: 100%; box-sizing: border-box; display: flex; flex-direction: column;
+            align-items: center; justify-content: center;
+            padding: clamp(4px, 1.2vh, 12px); gap: clamp(4px, 1.1vh, 10px); }
+    @media (max-height: 520px) { .howto { display: none; } }
+    @media (max-height: 380px) { .hud { display: none; } }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="hud">
+      <div>手势: <span id="gesture">等待...</span> | 速度: <span id="speed">0</span> | 分数: <span id="score">0</span></div>
+      <div id="status" class="bad"></div>
+    </div>
+
+    <div class="howto">
+      <strong>怎么玩：</strong>支持 5 个手势：ThumbLeft 左移，ThumbRight 右移，ThumbUp/Awesome 加速，Palm 减速。避开路上的车辆，速度越高得分越快，键盘 W/S/A/D 可测试。
+    </div>
+    <div class="stage">
+      <canvas id="game" width="360" height="560"></canvas>
+    </div>
+    <div class="hud">
+      <div>ThumbLeft 左移，ThumbRight 右移，ThumbUp/Awesome 加速，Palm 减速。</div>
+      <div>键盘测试：<kbd>W</kbd><kbd>S</kbd><kbd>A</kbd><kbd>D</kbd></div>
+    </div>
+  </div>
+<script>
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+
+/* 画布按可用空间等比铺满（窗口/iframe 缩放都跟着变，且不改画布内部分辨率） */
+(function fitCanvas() {
+  const box = canvas.parentElement;
+  function apply() {
+    const ar = canvas.width / canvas.height;
+    const aw = box.clientWidth, ah = box.clientHeight;
+    if (!aw || !ah) return;
+    let w = aw, h = w / ar;
+    if (h > ah) { h = ah; w = h * ar; }
+    canvas.style.width = Math.max(40, Math.floor(w)) + 'px';
+    canvas.style.height = Math.max(40, Math.floor(h)) + 'px';
+  }
+  addEventListener('resize', apply);
+  if (window.ResizeObserver) new ResizeObserver(apply).observe(box);
+  apply();
+})();
+const gestureEl = document.getElementById('gesture');
+const speedEl = document.getElementById('speed');
+const scoreEl = document.getElementById('score');
+const statusEl = document.getElementById('status');
+
+const W = canvas.width;
+const H = canvas.height;
+const road = { left: 58, right: 302 };
+let car, traffic, roadOffset, score, crashed;
+const input = { accel: false, brake: false, left: false, right: false };
+
+const GESTURE_ACTIONS = {
+  ThumbLeft: 'left',
+  ThumbRight: 'right',
+  ThumbUp: 'accel',
+  Awesome: 'accel',
+  Palm: 'brake'
+};
+
+function reset() {
+  car = { x: W / 2, y: H - 78, w: 26, h: 42, speed: 0 };
+  traffic = [];
+  roadOffset = 0;
+  score = 0;
+  crashed = false;
+}
+
+function pulse(action) {
+  if (crashed && (action === 'accel' || action === 'brake')) reset();
+  input[action] = true;
+  setTimeout(() => { input[action] = false; }, 260);
+}
+
+function addTraffic() {
+  const margin = 18;
+  const lanes = [
+    road.left + margin,
+    road.left + (road.right - road.left) * 0.28,
+    W / 2,
+    road.left + (road.right - road.left) * 0.72,
+    road.right - margin
+  ];
+  const x = lanes[Math.floor(Math.random() * lanes.length)];
+  traffic.push({ x, y: -60, w: 28, h: 44, color: ['#ef4444', '#22c55e', '#60a5fa'][Math.floor(Math.random() * 3)] });
+}
+
+function overlaps(a, b) {
+  return Math.abs(a.x - b.x) < (a.w + b.w) / 2 && Math.abs(a.y - b.y) < (a.h + b.h) / 2;
+}
+
+function update() {
+  if (!crashed) {
+    if (input.accel) car.speed += 0.08;
+    if (input.brake) car.speed -= 0.14;
+    car.speed *= 0.992;
+    car.speed = Math.max(0, Math.min(4.8, car.speed));
+    if (input.left) car.x -= 3.3 + car.speed * 0.28;
+    if (input.right) car.x += 3.3 + car.speed * 0.28;
+    car.x = Math.max(road.left + car.w / 2, Math.min(road.right - car.w / 2, car.x));
+
+    roadOffset = (roadOffset + car.speed * 2.2) % 48;
+    if (Math.random() < 0.012 + car.speed * 0.005) addTraffic();
+    for (const t of traffic) {
+      t.y += 1.8 + car.speed * 1.25;
+      if (overlaps(car, t)) crashed = true;
+    }
+    traffic = traffic.filter(t => t.y < H + 70);
+    score += car.speed * 0.03;
+  }
+  speedEl.textContent = Math.round(car.speed * 28);
+  scoreEl.textContent = Math.floor(score);
+}
+
+function rect(x, y, w, h, color) {
+  ctx.fillStyle = color;
+  ctx.fillRect(Math.round(x), Math.round(y), Math.round(w), Math.round(h));
+}
+
+function drawCar(c, color) {
+  rect(c.x - c.w / 2, c.y - c.h / 2, c.w, c.h, color);
+  rect(c.x - c.w / 2 + 5, c.y - c.h / 2 + 6, c.w - 10, 12, '#93c5fd');
+  rect(c.x - c.w / 2 - 3, c.y - c.h / 2 + 6, 4, 10, '#030712');
+  rect(c.x + c.w / 2 - 1, c.y - c.h / 2 + 6, 4, 10, '#030712');
+  rect(c.x - c.w / 2 - 3, c.y + c.h / 2 - 16, 4, 10, '#030712');
+  rect(c.x + c.w / 2 - 1, c.y + c.h / 2 - 16, 4, 10, '#030712');
+}
+
+function draw() {
+  rect(0, 0, W, H, '#14532d');
+  rect(road.left, 0, road.right - road.left, H, '#374151');
+  rect(road.left - 6, 0, 6, H, '#facc15');
+  rect(road.right, 0, 6, H, '#facc15');
+  for (let y = -48 + roadOffset; y < H; y += 48) {
+    rect(W / 2 - 3, y, 6, 26, '#f9fafb');
+  }
+  for (const t of traffic) drawCar(t, t.color);
+  drawCar(car, crashed ? '#f97316' : '#facc15');
+
+  if (crashed) {
+    ctx.fillStyle = 'rgba(17, 24, 39, 0.76)';
+    ctx.fillRect(0, 0, W, H);
+    ctx.fillStyle = '#f9fafb';
+    ctx.font = '28px monospace';
+    ctx.textAlign = 'center';
+    ctx.fillText('CRASH!', W / 2, H / 2 - 10);
+    ctx.font = '14px monospace';
+    ctx.fillText('做 ThumbUp 或 Palm，或按 W/S 重开', W / 2, H / 2 + 20);
+  }
+}
+
+function loop() {
+  update();
+  draw();
+  requestAnimationFrame(loop);
+}
+
+function handleGesture(name, confidence) {
+  const action = GESTURE_ACTIONS[name];
+  gestureEl.textContent = `${name} -> ${action || '无动作'}`;
+  if (action) pulse(action);
+}
+
+function connectWs() {
+  const wsUrl = `ws://${location.hostname}:8765`;
+  const ws = new WebSocket(wsUrl);
+  ws.onopen = () => { statusEl.textContent = ''; statusEl.className = 'ok'; };
+  ws.onclose = () => { statusEl.textContent = ''; statusEl.className = 'bad'; setTimeout(connectWs, 1000); };
+  ws.onerror = () => ws.close();
+  ws.onmessage = ev => {
+    const data = JSON.parse(ev.data);
+    if (data.type === 'gesture') handleGesture(data.name, data.confidence);
+  };
+}
+
+document.addEventListener('keydown', e => {
+  const map = { KeyW: 'accel', ArrowUp: 'accel', KeyS: 'brake', ArrowDown: 'brake', KeyA: 'left', ArrowLeft: 'left', KeyD: 'right', ArrowRight: 'right' };
+  if (map[e.code]) pulse(map[e.code]);
+});
+
+reset();
+connectWs();
+loop();
+</script>
+</body>
+</html>

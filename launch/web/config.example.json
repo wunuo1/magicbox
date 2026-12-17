@@ -1,0 +1,83 @@
+{
+  "controller": {
+    "led": true,
+    "startup_sound": false,
+    "voice_start_timeout": 90,
+    "api_port": 8091,
+    "voice_resident": false,
+    "clear_logs_on_boot": true
+  },
+  "voice": {
+    "audio_device": "plughw:0,0",
+    "llm_model": "config/qwen2.5-1.5b-instruct-q5_k_m.gguf",
+    "cute_words": "你好，请问有什么我能帮你的吗？",
+    "asr_model": "config/sense-voice-small-fp16.gguf",
+    "tts_config": "dep/sherpa-onnx/matcha-icefall-zh-baker",
+    "tts_engine": "speech_agent",
+    "tts_voice": "x3_lingfeichen_assist",
+    "tts_speed": 82,
+    "tts_pitch": 80,
+    "tts_auto_lang": false,
+    "asr_engine": "speech_agent",
+    "asr_warmup_delay": 5,
+    "asr_min_free_mb": 1800,
+    "kws_config": "dep/sherpa-onnx/sherpa-onnx-kws-zipformer-wenetspeech-3.3M-2024-01-01",
+    "continuous_wake_mode": false,
+    "speaker_volume": 27,
+    "backend": "local",
+    "cloud": {
+      "base_url": "https://ai-api.d-robotics.cc/v1",
+      "api_key": "",
+      "model": "deepseek-flash",
+      "timeout": 60,
+      "max_tokens": 4096
+    },
+    "end_silence_ms": 890,
+    "history_turns": 3,
+    "system_prompt": "你是一个语音对话助手，回答简短，口语化，中文提问你就中文回复，英文提问你就英文回复"
+  },
+  "web": {
+    "port": 8090
+  },
+  "vlm": {
+    "model": "internvl3-1b",
+    "prompt": "请用一句中文描述画面内容。",
+    "llm_threads": 6,
+    "presets": [
+      "描述一下画面。",
+      "画面里有几个人？"
+    ],
+    "system_prompt": "你是一个中文视觉助手，请用简体中文回答。",
+    "backend": "local",
+    "cloud": {
+      "base_url": "https://ai-api.d-robotics.cc/v1",
+      "api_key": "",
+      "model": "deepseek-flash",
+      "timeout": 60,
+      "max_tokens": 4096
+    }
+  },
+  "gesture": {
+    "left_duty": 9,
+    "right_duty": 7
+  },
+  "yolo": {
+    "workconfig": "config/yolo26s_workconfig.json",
+    "width": 960,
+    "height": 544
+  },
+  "buttons": [
+    {
+      "pin": 16,
+      "mode": 2
+    },
+    {
+      "pin": 22,
+      "mode": 4
+    },
+    {
+      "pin": 26,
+      "mode": 5
+    }
+  ]
+}

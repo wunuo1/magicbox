@@ -1,0 +1,14 @@
+=== bench after @ 2026-10-27 19:49:54 ===
+--- Phase A: 外放语音 x5 ---
+phase_a_window_s=35.3 aplay_rc=0
+phase_a_asr_results=0 texts=[]
+asr_cost_ms_recent=[1562, 1515]
+overruns_5min=2
+--- Phase B: 3 轮问答 ---
+q1 first_audio=2.82s reply_total=17.06s self_trigger=0 []
+q2 first_audio=2.17s reply_total=5.10s self_trigger=0 []
+q3 first_audio=0.53s reply_total=14.81s self_trigger=0 []
+--- Phase C: 资源 ---
+audio_io rss_mb=707 cpu_pct=%cpu=
+qwen_llm rss_mb=2271 cpu_pct=%cpu=
+mem_used_mb=2673

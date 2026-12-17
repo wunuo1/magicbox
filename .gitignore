@@ -1,0 +1,60 @@
+# ============================================================================
+# MagicBox .gitignore
+#
+# 提交范围：launch/、app/ros_ws/src/、config/ 下的小文本配置、docs/、.bench/ 等
+# 不提交：模型权重、第三方依赖、构建产物、运行日志、测试录音、含密钥的运行配置
+# 本文件在 git init 前生效；后续如需强制加入被忽略文件，使用 `git add -f`。
+# ============================================================================
+
+# --- 1. 本机运行配置 / 凭据 ---
+# launch/web/config.json 由网页保存配置时生成，可能含云服务 API key；
+# 模板 config.example.json 会提交，内含的 key 已清空。
+launch/web/config.json
+.env
+.env.*
+*.pem
+*.key
+id_rsa*
+
+# --- 2. 模型 / 权重 / 大体积数据（按 README 获取） ---
+# 单个模型可达 1GB+，GitHub 单文件硬上限 100MB；统一通过 README 或网页下载。
+*.gguf
+*.onnx
+*.hbm
+*.bin
+*.nv12
+*.pt
+*.pth
+*.safetensors
+config/*.jpg
+# SenseVoiceGGUF 目录里是 Git LFS 指针文件（非真实模型），模型不入库。
+app/ros_ws/src/magicbox_audio_io/SenseVoiceGGUF/
+# 根目录遗留的 ASR 特征文件，代码中未引用。
+fbank_lfr_cmvn_feature.json
+
+# --- 3. 第三方依赖 / 构建与运行产物 ---
+# llama.cpp、sherpa-onnx、VLM 模型等在 dep/ 下。
+dep/
+# launch/python-libs 是未使用的 vendored Flask 等库（Web 服务只用标准库）。
+launch/python-libs/
+# ROS 2 / colcon 构建、安装、日志产物。
+app/ros_ws/build/
+app/ros_ws/install/
+app/ros_ws/log/
+# 运行日志。
+log/
+*.log
+
+# --- 4. 测试 / 压测产物（含现场录音与日志；如需公开请先审查内容） ---
+audio_test/
+performance_*.txt
+solver.bin
+launch/web/static/asr_long.wav
+
+# --- 5. Python / 编辑器 / 备份 ---
+__pycache__/
+*.py[cod]
+*.bak
+*.backup
+*.swp
+*~

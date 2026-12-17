@@ -1,0 +1,205 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Gesture Flappy Bird</title>
+  <style>
+    html, body { margin: 0; height: 100%; overflow: hidden; background: #0f172a; color: #e2e8f0; font-family: Arial, sans-serif; }
+    .wrap { display: grid; place-items: center; height: 100%; gap: 10px; }
+    canvas { display: block; box-sizing: border-box; image-rendering: pixelated; border: 4px solid #334155; background: #7dd3fc; }
+    .hud { flex: 0 0 auto; width: 100%; max-width: 980px; box-sizing: border-box;
+           display: flex; justify-content: space-between; gap: 12px;
+           font-size: clamp(10px, 1.5vh, 14px);
+           white-space: nowrap; overflow: hidden; }
+    .ok { color: #86efac; }
+    .bad { color: #fca5a5; }
+    kbd { background: #1e293b; border: 1px solid #475569; border-radius: 4px; padding: 2px 6px; }
+    .howto { flex: 0 0 auto; width: 100%; max-width: 980px; box-sizing: border-box;
+             padding: clamp(4px, 1vh, 12px) clamp(6px, 1.4vh, 14px); border: 1px solid #475569; border-radius: 12px; background: rgba(15, 23, 42, 0.86); color: #dbeafe; line-height: 1.45; font-size: clamp(10px, 1.45vh, 14px); }
+    .howto strong { color: #facc15; }
+
+    /* 自适应：整页铺满可视区，永远不出滚动条 */
+    .stage { flex: 1 1 auto; min-height: 0; width: 100%; display: flex;
+             align-items: center; justify-content: center; }
+    .wrap { height: 100%; box-sizing: border-box; display: flex; flex-direction: column;
+            align-items: center; justify-content: center;
+            padding: clamp(4px, 1.2vh, 12px); gap: clamp(4px, 1.1vh, 10px); }
+    @media (max-height: 520px) { .howto { display: none; } }
+    @media (max-height: 380px) { .hud { display: none; } }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="hud">
+      <div>手势: <span id="gesture">等待...</span> | 分数: <span id="score">0</span></div>
+      <div id="status" class="bad"></div>
+    </div>
+
+    <div class="howto">
+      <strong>怎么玩：</strong>只做 Okay 手势让小鸟轻微振翅上升；其它手势会显示在状态栏，但不会控制小鸟。开局管道间隙更宽，分数越高会慢慢变窄；小鸟下落速度已放慢，穿过一组管道得 1 分。撞到后再次做 Okay 手势即可重新开始，键盘空格/鼠标点击可测试。
+    </div>
+    <div class="stage">
+      <canvas id="game" width="480" height="270"></canvas>
+    </div>
+    <div class="hud">
+      <div>用 <kbd>空格</kbd>/<kbd>鼠标</kbd> 也可测试；真实手势控制只响应 Okay。</div>
+      <div>撞到管道后做 Okay 重开</div>
+    </div>
+  </div>
+<script>
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+
+/* 画布按可用空间等比铺满（窗口/iframe 缩放都跟着变，且不改画布内部分辨率） */
+(function fitCanvas() {
+  const box = canvas.parentElement;
+  function apply() {
+    const ar = canvas.width / canvas.height;
+    const aw = box.clientWidth, ah = box.clientHeight;
+    if (!aw || !ah) return;
+    let w = aw, h = w / ar;
+    if (h > ah) { h = ah; w = h * ar; }
+    canvas.style.width = Math.max(40, Math.floor(w)) + 'px';
+    canvas.style.height = Math.max(40, Math.floor(h)) + 'px';
+  }
+  addEventListener('resize', apply);
+  if (window.ResizeObserver) new ResizeObserver(apply).observe(box);
+  apply();
+})();
+const gestureEl = document.getElementById('gesture');
+const scoreEl = document.getElementById('score');
+const statusEl = document.getElementById('status');
+
+const W = canvas.width;
+const H = canvas.height;
+let bird, pipes, score, frame, gameOver;
+let lastFlapAt = 0;
+
+function reset() {
+  bird = { x: 92, y: 110, vy: 0, size: 12 };
+  pipes = [];
+  score = 0;
+  frame = 0;
+  gameOver = false;
+}
+
+function flap() {
+  const now = performance.now();
+  if (now - lastFlapAt < 120) return;
+  lastFlapAt = now;
+  if (gameOver) reset();
+  bird.vy = -3.6;
+}
+
+function currentGap() {
+  // Start friendly, then gradually tighten the gap as the score rises.
+  return Math.max(72, 160 - score * 4);
+}
+
+function addPipe() {
+  const gap = currentGap();
+  const top = 30 + Math.random() * (H - gap - 64);
+  pipes.push({ x: W + 16, top, bottom: top + gap, gap, passed: false });
+}
+
+function hitPipe(p) {
+  const bx1 = bird.x - bird.size;
+  const bx2 = bird.x + bird.size;
+  const by1 = bird.y - bird.size;
+  const by2 = bird.y + bird.size;
+  const px1 = p.x;
+  const px2 = p.x + 30;
+  return bx2 > px1 && bx1 < px2 && (by1 < p.top || by2 > p.bottom);
+}
+
+function update() {
+  if (!gameOver) {
+    frame++;
+    bird.vy += 0.18;
+    bird.y += bird.vy;
+    if (frame % 88 === 0) addPipe();
+    for (const p of pipes) {
+      p.x -= 1.8;
+      if (!p.passed && p.x + 30 < bird.x) {
+        p.passed = true;
+        score++;
+        scoreEl.textContent = score;
+      }
+      if (hitPipe(p)) gameOver = true;
+    }
+    pipes = pipes.filter(p => p.x > -40);
+    if (bird.y > H - bird.size || bird.y < bird.size) gameOver = true;
+  }
+}
+
+function rect(x, y, w, h, color) {
+  ctx.fillStyle = color;
+  ctx.fillRect(Math.round(x), Math.round(y), Math.round(w), Math.round(h));
+}
+
+function draw() {
+  rect(0, 0, W, H, '#7dd3fc');
+  rect(0, H - 24, W, 24, '#22c55e');
+  rect(0, H - 16, W, 16, '#16a34a');
+
+  for (const p of pipes) {
+    rect(p.x, 0, 30, p.top, '#15803d');
+    rect(p.x - 3, p.top - 8, 36, 8, '#166534');
+    rect(p.x, p.bottom, 30, H - 24 - p.bottom, '#15803d');
+    rect(p.x - 3, p.bottom, 36, 8, '#166534');
+  }
+
+  rect(bird.x - 12, bird.y - 10, 24, 20, '#facc15');
+  rect(bird.x + 6, bird.y - 3, 12, 6, '#fb923c');
+  rect(bird.x + 2, bird.y - 7, 4, 4, '#0f172a');
+  rect(bird.x - 13, bird.y + 2, 9, 6, '#fde047');
+
+  if (gameOver) {
+    ctx.fillStyle = 'rgba(15, 23, 42, 0.72)';
+    ctx.fillRect(0, 0, W, H);
+    ctx.fillStyle = '#f8fafc';
+    ctx.font = '24px monospace';
+    ctx.textAlign = 'center';
+    ctx.fillText('GAME OVER', W / 2, H / 2 - 8);
+    ctx.font = '14px monospace';
+    ctx.fillText('做手势或按空格重新开始', W / 2, H / 2 + 18);
+  }
+}
+
+function loop() {
+  update();
+  draw();
+  requestAnimationFrame(loop);
+}
+
+function connectWs() {
+  const wsUrl = `ws://${location.hostname}:8765`;
+  const ws = new WebSocket(wsUrl);
+  ws.onopen = () => {
+    statusEl.textContent = '';
+    statusEl.className = 'ok';
+  };
+  ws.onclose = () => {
+    statusEl.textContent = '';
+    statusEl.className = 'bad';
+    setTimeout(connectWs, 1000);
+  };
+  ws.onerror = () => ws.close();
+  ws.onmessage = (ev) => {
+    const data = JSON.parse(ev.data);
+    if (data.type !== 'gesture') return;
+    const isOkay = data.name === 'Okay';
+    gestureEl.textContent = `${data.name}${isOkay ? ' -> 振翅' : ' -> 忽略'}`;
+    if (isOkay) flap();
+  };
+}
+
+document.addEventListener('keydown', e => { if (e.code === 'Space') flap(); });
+canvas.addEventListener('pointerdown', flap);
+reset();
+connectWs();
+loop();
+</script>
+</body>
+</html>

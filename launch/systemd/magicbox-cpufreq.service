@@ -1,0 +1,19 @@
+[Unit]
+Description=MagicBox: pin CPU frequency governor to performance (1.5GHz)
+# 厂商镜像默认 schedutil，8 核频率在 300M/600M/1.2G/1.5G 之间跳，
+# 语音/推理链路的首字延迟和出字速度会跟着抖。这里钉死最高频。
+After=local-fs.target
+Before=magicbox-start.service magicbox-web.service
+StartLimitIntervalSec=60
+StartLimitBurst=3
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+# 板子是单 policy（policy0 覆盖 8 个核），循环写一遍更保险
+ExecStart=/bin/sh -c 'for p in /sys/devices/system/cpu/cpufreq/policy*; do echo performance > "$p/scaling_governor" || exit 1; done'
+# 校验：没写进去就报错，避免"开机以为生效了其实没生效"
+ExecStartPost=/bin/sh -c 'for p in /sys/devices/system/cpu/cpufreq/policy*; do [ "$(cat "$p/scaling_governor")" = performance ] || { echo "governor set failed: $p"; exit 1; }; done'
+
+[Install]
+WantedBy=multi-user.target

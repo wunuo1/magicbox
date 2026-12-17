@@ -1,0 +1,1209 @@
+#!/usr/bin/env python3
+# Copyright (c) 2026 MagicBox
+#
+# 视觉问答「对话」服务：
+#   - 订阅相机 /image(CompressedImage)，缓存最新一帧
+#   - 在 8092 端口提供一个小网页：左边相机画面，右边是对话
+#   - 卡片启动时起一个常驻推理引擎（hobot_llamacpp, feed_type=1），
+#     模型由引擎在启动时加载一次；每问一次只发「一帧图 + 一句问」过去
+#
+# 三种状态都在 /state 里轮询出来，所以提问后不用刷新页面：
+#   status=pending（正在算）/ done（有回答）/ error（失败原因）
+# 每轮的输入图片按 turn id 存在内存里，网页用 /shot/<id>.jpg 显示在气泡里。
+#
+# 为什么模型要常驻：
+#   hobot_llamacpp 每起一次进程都要重新加载视觉塔(.bin)和大模型(.gguf)，
+#   实测 13~20 秒，比回答问题本身还慢；现在启动时加载一次，
+#   之后每轮只花视觉编码(BPU 2~4 秒) + prefill/decode(CPU 20 秒左右)。
+#   引擎没起来时（例如加载超时）仍会回退到「每问起一次进程」的老路径。
+#
+# 回答文字从引擎 stdout 收（字节级增量解码，汉字不会被拆开变成 �），
+# 每轮结束以包装脚本打印的 __VLM_DONE__ 为准。
+#
+# 云端推理：
+#   config.json 里 vlm.backend=cloud 时，把这一帧 base64 塞进 OpenAI 兼容的
+#   /chat/completions 请求（OpenAI、DeepSeek、通义、Ollama、vLLM 都行）。
+#   每次提问都重新读配置，所以网页「配置」页切本地/云端不用重开卡片。
+
+import atexit
+import base64
+import codecs
+import json
+import os
+import signal
+import subprocess
+import threading
+import time
+import urllib.error
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import cv2
+import numpy as np
+import rclpy
+from ai_msgs.msg import PerceptionTargets
+from rclpy.node import Node
+from rclpy.qos import QoSProfile, ReliabilityPolicy, HistoryPolicy
+from sensor_msgs.msg import CompressedImage, Image
+from std_msgs.msg import String
+
+SHOT = '/tmp/magicbox_vlm_chat.jpg'
+# 常驻推理引擎的话题（只在本进程和引擎进程之间用，不占相机话题）
+ENGINE_IMG = '/vlm_ask_img'
+ENGINE_TXT = '/vlm_prompt'
+ENGINE_OUT = '/vlm_text'
+ENGINE_AI = '/vlm_ai'
+DEFAULT_CONFIG = '/userdata/magicbox/launch/web/config.json'
+# config.json 里还没写过 presets 时用这一组（和网页「配置」页的默认值一致）
+DEFAULT_PRESETS = ['描述一下画面。', '画面里有几个人？', '画面里最显眼的东西是什么颜色？']
+MAX_TURNS = 40          # 内存里保留最近多少轮（含图片）
+
+
+def html_escape(text):
+    return (str(text).replace('&', '&amp;').replace('<', '&lt;')
+            .replace('>', '&gt;').replace('"', '&quot;'))
+
+
+def _ion_mb():
+    try:
+        with open('/sys/kernel/debug/ion/heaps/all_heap_info') as fp:
+            for line in fp:
+                if 'heap total size' in line:
+                    return int(line.split()[-1]) // (1024 * 1024)
+    except (OSError, ValueError):
+        pass
+    return 0
+
+
+PAGE = r'''<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>视觉问答 · {{MODEL}}</title>
+<style>
+:root{--fg:#28303a;--muted:#8a919c;--line:#e9ecf1;--card:#fff;
+  --accent:#ea580c;--shadow:0 10px 30px rgba(23,35,58,.07)}
+*{box-sizing:border-box}
+body{margin:0;min-height:100%;color:var(--fg);
+  background:radial-gradient(1100px 520px at 8% -12%,#fff5e9 0%,rgba(255,245,233,0) 62%),
+             radial-gradient(900px 480px at 100% 0%,#f2f7ff 0%,rgba(242,247,255,0) 55%),
+             linear-gradient(180deg,#f7f8fb,#f2f4f8);
+  font:14px/1.65 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;
+  -webkit-font-smoothing:antialiased}
+.app{max-width:1280px;margin:0 auto;padding:22px 20px 26px}
+.top{display:flex;align-items:center;gap:12px;margin:0 0 16px;flex-wrap:wrap}
+.top h1{font-size:20px;margin:0;letter-spacing:-.3px;font-weight:700}
+.status{display:inline-flex;align-items:center;gap:7px;padding:.28rem .72rem;border-radius:999px;
+  background:#eefaf1;color:#12703a;font-size:12px;font-weight:650;border:1px solid #d8f0df}
+.status .dot{width:7px;height:7px;border-radius:50%;background:#22c55e;
+  box-shadow:0 0 0 3px rgba(34,197,94,.16)}
+.status.off{background:#fff6e8;color:#9a6209;border-color:#f6e3bd}
+.status.off .dot{background:#f59e0b;box-shadow:0 0 0 3px rgba(245,158,11,.16)}
+.chip-model{font-size:12px;color:#8a6d3b;background:#fffaf0;border:1px solid #f6e3bd;
+  border-radius:999px;padding:.26rem .68rem;font-weight:650}
+.chip-en{font-size:11px;color:#b45309;background:#fff7ed;border:1px solid #fed7aa;
+  border-radius:999px;padding:.2rem .55rem;font-weight:650}
+.top .spacer{flex:1}
+.grid{display:grid;grid-template-columns:minmax(300px,.92fr) minmax(420px,1.18fr);
+  gap:18px;align-items:start}
+@media (max-width:940px){.grid{grid-template-columns:1fr}.cam-col{position:static}}
+.card{background:var(--card);border:1px solid var(--line);border-radius:18px;box-shadow:var(--shadow)}
+.cam-col{position:sticky;top:18px}
+.cam-wrap{overflow:hidden}
+.tips{margin-top:14px;padding:14px 16px 15px}
+.tips h3{margin:0 0 9px;font-size:12.5px;color:#5b6472;font-weight:650;letter-spacing:.2px}
+.tips ul{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:11px}
+.tips li{display:flex;flex-direction:column;gap:2px}
+.tips b{font-size:12.5px;color:#3f2d1b;font-weight:650}
+.tips span{font-size:12px;color:var(--muted);line-height:1.55}
+.cam-head{display:flex;align-items:center;gap:10px;padding:14px 16px 10px}
+.cam-head h2{margin:0;font-size:14px;font-weight:650}
+.live{display:inline-flex;align-items:center;gap:6px;font-size:10.5px;font-weight:750;
+  letter-spacing:.6px;color:#dc2626;background:#fef2f2;border:1px solid #fecaca;
+  border-radius:999px;padding:.12rem .5rem}
+.live i{width:6px;height:6px;border-radius:50%;background:#ef4444;animation:pulse 1.6s infinite}
+@keyframes pulse{0%,100%{opacity:1;transform:scale(1)}50%{opacity:.4;transform:scale(.75)}}
+.cam-box{padding:0 12px}
+.cam{display:block;width:100%;aspect-ratio:16/9;object-fit:cover;border-radius:13px;
+  background:#0f1216;box-shadow:0 6px 18px rgba(15,18,22,.18)}
+.cam-foot{padding:11px 16px 15px;color:var(--muted);font-size:12px}
+.chat{display:flex;flex-direction:column;height:calc(100vh - 148px);min-height:470px;
+  max-height:840px;overflow:hidden}
+.chat-head{display:flex;align-items:center;gap:10px;padding:13px 16px;
+  border-bottom:1px solid var(--line);background:linear-gradient(180deg,#fff,#fdfcfb)}
+.chat-head h2{margin:0;font-size:14px;font-weight:650}
+.chat-head .spacer{flex:1}
+.chat-head .meta{font-size:12px;color:var(--muted)}
+.msgs{flex:1;overflow-y:auto;padding:18px 16px 20px;display:flex;flex-direction:column;gap:16px;
+  background:linear-gradient(180deg,#fcfcfd,#fff 140px)}
+.msgs::-webkit-scrollbar{width:8px}
+.msgs::-webkit-scrollbar-thumb{background:#e3e7ed;border-radius:8px}
+.empty{margin:auto;text-align:center;color:var(--muted);padding:34px 18px}
+.empty .ico{font-size:32px;line-height:1;margin-bottom:8px}
+.empty b{display:block;color:#5b6472;font-size:15px;font-weight:650;margin-bottom:4px}
+.empty span{font-size:12.5px}
+.turn{display:flex;flex-direction:column;gap:8px}
+.shot{max-width:230px;max-height:170px;border-radius:12px;border:1px solid var(--line);
+  display:block;box-shadow:0 3px 10px rgba(23,35,58,.07);align-self:flex-end}
+.msg{max-width:80%;padding:10px 13px;border-radius:14px;white-space:pre-wrap;
+  word-break:break-word;font-size:14px;line-height:1.62;
+  box-shadow:0 1px 2px rgba(23,35,58,.04)}
+.me{align-self:flex-end;background:linear-gradient(135deg,#fff3e6,#ffe9d3);
+  border:1px solid #f7dcbc;border-bottom-right-radius:5px;color:#5b3b17}
+.bot{align-self:flex-start;background:#fff;border:1px solid var(--line);
+  border-bottom-left-radius:5px}
+.bot.pending{color:#9a6a1e;background:#fffbf3;border-color:#f6e3bd}
+.bot.pending::after{content:'…';animation:blink 1.15s infinite;font-weight:700}
+@keyframes blink{0%,100%{opacity:.2}50%{opacity:1}}
+.bot.err{color:#b42318;background:#fff6f5;border-color:#f6d3cf}
+.bot b{color:#8a4a00;font-weight:700}
+.bot code{background:#f3f5f8;border:1px solid #e9ecf1;border-radius:5px;
+  padding:.05rem .3rem;font-size:12.5px;font-family:ui-monospace,Menlo,Consolas,monospace}
+.meta{font-size:11.5px;color:#a3a9b3;padding-left:3px}
+.sys{align-self:center;color:var(--muted);font-size:12px;background:#f2f4f7;
+  border-radius:999px;padding:.18rem .7rem}
+.quick{display:flex;gap:8px;flex-wrap:wrap;align-items:center;padding:10px 16px 2px}
+.quick .label{font-size:12px;color:var(--muted);margin-right:2px}
+.chip{background:#fff;border:1px solid var(--line);color:#4a5462;border-radius:999px;
+  padding:.36rem .8rem;font-size:12.5px;cursor:pointer;font-family:inherit;
+  transition:background .15s,border-color .15s,color .15s}
+.chip:hover{border-color:#f0c891;background:#fffaf2;color:#9a5b00}
+.hint{padding:9px 16px;font-size:12px;color:var(--muted);border-top:1px dashed var(--line);
+  background:#fcfcfd}
+.hint.busy{color:#9a6a1e}
+.composer{display:flex;gap:10px;padding:12px 14px 14px;border-top:1px solid var(--line);background:#fff}
+.field{flex:1;display:flex;align-items:center;background:#f7f8fa;border:1px solid var(--line);
+  border-radius:14px;padding:0 12px;transition:background .15s,border-color .15s,box-shadow .15s}
+.field:focus-within{background:#fff;border-color:#f0c891;box-shadow:0 0 0 3px rgba(240,200,145,.22)}
+.field input{flex:1;border:0;background:transparent;padding:11px 0;font-size:14px;
+  font-family:inherit;color:var(--fg);outline:none}
+.field input::placeholder{color:#aab1bb}
+.btn{border:0;border-radius:12px;padding:11px 18px;font-size:14px;font-weight:650;
+  font-family:inherit;cursor:pointer;transition:filter .15s,opacity .15s}
+.btn.primary{background:linear-gradient(135deg,#fb923c,#ea580c);color:#fff;
+  box-shadow:0 6px 16px rgba(234,88,12,.22)}
+.btn.primary:hover{filter:brightness(1.05)}
+.btn.primary:disabled{opacity:.5;box-shadow:none;cursor:default;filter:none}
+.btn.ghost{background:#fff;color:#4a5462;border:1px solid var(--line);font-weight:600;padding:9px 14px}
+.btn.ghost:hover{background:#fffaf2;border-color:#f0c891;color:#9a5b00}
+@media (max-width:520px){
+  .app{padding:16px 12px 18px}
+  .chat{height:auto;min-height:0;max-height:none}
+  .msgs{min-height:320px}
+  .msg{max-width:88%}
+}
+</style></head>
+<body><div class="app">
+  <div class="top">
+    <h1>视觉问答</h1>
+    <span class="status" id="status"><i class="dot" id="dot"></i><span id="statusText">连接中…</span></span>
+    <span class="chip-model" id="model">{{MODEL}}</span>
+    <span class="chip-en" id="enTag" hidden>只支持英文</span>
+    <span class="spacer"></span>
+    <button class="btn ghost" id="clear">清空对话</button>
+  </div>
+  <div class="grid">
+    <div class="cam-col">
+      <div class="card cam-wrap">
+        <div class="cam-head"><h2>实时画面</h2><span class="live"><i></i>LIVE</span></div>
+        <div class="cam-box"><img class="cam" id="cam" alt="相机画面"></div>
+        <div class="cam-foot">提问时会抓取一帧原分辨率画面送进模型，这里只是预览。</div>
+      </div>
+      <div class="card tips">
+        <h3>使用提示</h3>
+        <ul>
+          <li><b>本地 / 云端随时切</b><span>在「配置 → 功能配置 → 视觉问答 → 运行方式」里切换，下一问就生效，不用重开卡片。</span></li>
+        </ul>
+      </div>
+    </div>
+    <div class="card chat">
+      <div class="chat-head">
+        <h2>对话</h2>
+        <span class="spacer"></span>
+        <span class="meta" id="turnMeta"></span>
+      </div>
+      <div class="msgs" id="msgs"></div>
+      <div class="hint" id="hint">每问一次都会重新看一帧画面；气泡上方的图就是这次送进去的那一帧。</div>
+      <div class="quick" id="chips"></div>
+      <div class="composer">
+        <div class="field"><input id="q" placeholder="问问画面里有什么，例如：画面里有几个人？" autocomplete="off"></div>
+        <button class="btn primary" id="send">发送</button>
+      </div>
+    </div>
+  </div>
+</div>
+<script>
+const msgs = document.getElementById('msgs');
+const q = document.getElementById('q');
+const send = document.getElementById('send');
+const clearBtn = document.getElementById('clear');
+const hint = document.getElementById('hint');
+const cam = document.getElementById('cam');
+const dot = document.getElementById('dot');
+const statusEl = document.getElementById('status');
+const statusText = document.getElementById('statusText');
+const modelName = document.getElementById('model');
+const enTag = document.getElementById('enTag');
+const turnMeta = document.getElementById('turnMeta');
+let rendered = new Map();     // turn id -> {wrap, bot, meta}
+let busy = false;
+let emptyEl = null;
+
+function nearBottom() {
+  return msgs.scrollHeight - msgs.scrollTop - msgs.clientHeight < 90;
+}
+function scrollDown(force) {
+  if (force || nearBottom()) msgs.scrollTop = msgs.scrollHeight;
+}
+function syncEmpty(count) {
+  if (count > 0) {
+    if (emptyEl) { emptyEl.remove(); emptyEl = null; }
+    return;
+  }
+  if (emptyEl) return;
+  emptyEl = document.createElement('div');
+  emptyEl.className = 'empty';
+  emptyEl.innerHTML = '<div class="ico">📷</div>'
+    + '<b>问点什么吧</b>'
+    + '<span>点下面的快捷提问，或者直接输入；每次都会先看一帧最新画面。</span>';
+  msgs.appendChild(emptyEl);
+}
+
+let lastPresets = null;
+function renderChips(list) {
+  const key = JSON.stringify(list || []);
+  if (key === lastPresets) return;
+  lastPresets = key;
+  const box = document.getElementById('chips');
+  box.innerHTML = '';
+  if (!list || !list.length) { box.style.display = 'none'; return; }
+  const label = document.createElement('span');
+  label.className = 'label';
+  label.textContent = '快捷提问';
+  box.appendChild(label);
+  for (const text of list) {
+    const b = document.createElement('button');
+    b.className = 'chip';
+    b.textContent = text;
+    b.onclick = () => { q.value = text; ask(); };
+    box.appendChild(b);
+  }
+  box.style.display = '';
+}
+
+// 云模型的回答常带 **粗体** / `代码`，原样显示会很丑；这里只做两个最常见的
+// 行内标记，用 DOM 节点拼（不做 innerHTML，避免把回答里的标签当 HTML 执行）
+function renderRich(el, text) {
+  el.textContent = '';
+  const re = /(\*\*[^*\n]+\*\*|`[^`\n]+`)/g;
+  let last = 0;
+  let m;
+  while ((m = re.exec(text)) !== null) {
+    if (m.index > last) el.appendChild(document.createTextNode(text.slice(last, m.index)));
+    const tok = m[0];
+    if (tok.startsWith('**')) {
+      const b = document.createElement('b');
+      b.textContent = tok.slice(2, -2);
+      el.appendChild(b);
+    } else {
+      const c = document.createElement('code');
+      c.textContent = tok.slice(1, -1);
+      el.appendChild(c);
+    }
+    last = m.index + tok.length;
+  }
+  if (last < text.length) el.appendChild(document.createTextNode(text.slice(last)));
+}
+
+function sys(text) {
+  const d = document.createElement('div');
+  d.className = 'msg sys';
+  d.textContent = text;
+  msgs.appendChild(d);
+  scrollDown(true);
+}
+
+async function startCam() {
+  cam.src = '/stream.mjpg';
+  cam.onerror = function () {
+    // 浏览器/网络不支持 MJPEG 就退回 1 秒一张的静态刷新
+    cam.onerror = null;
+    setInterval(function () { cam.src = '/frame.jpg?t=' + Date.now(); }, 800);
+  };
+}
+
+function renderTurns(turns) {
+  let changed = false;
+  let appended = false;
+  let finishedFresh = false;
+  for (const t of turns) {
+    let r = rendered.get(t.id);
+    if (!r) {
+      const wrap = document.createElement('div');
+      wrap.className = 'turn';
+      if (t.has_img) {
+        const img = document.createElement('img');
+        img.className = 'shot';
+        img.src = '/shot/' + t.id + '.jpg';
+        img.alt = '这一问的画面';
+        img.title = '提问时抓取的那一帧';
+        img.onload = () => scrollDown(false);   // 图片撑开高度后重新贴到底部
+        wrap.appendChild(img);
+      }
+      const me = document.createElement('div');
+      me.className = 'msg me';
+      me.textContent = t.q;
+      wrap.appendChild(me);
+      const bot = document.createElement('div');
+      bot.className = 'msg bot pending';
+      bot.textContent = '正在看图思考…';
+      wrap.appendChild(bot);
+      const meta = document.createElement('div');
+      meta.className = 'meta';
+      wrap.appendChild(meta);
+      msgs.appendChild(wrap);
+      r = {wrap, bot, meta};
+      rendered.set(t.id, r);
+      changed = true;
+      appended = true;
+    }
+    const bot = r.bot;
+    const meta = r.meta;
+    const wasPending = bot.className.indexOf('pending') >= 0;
+    if (t.status === 'pending') {
+      const secs = t.ts ? Math.max(1, Math.round(Date.now() / 1000 - t.ts)) : 0;
+      const txt = '正在看图思考…' + (secs ? '（' + secs + ' 秒）' : '');
+      if (bot.textContent !== txt) { bot.textContent = txt; changed = true; }
+      if (bot.className !== 'msg bot pending') { bot.className = 'msg bot pending'; changed = true; }
+      if (bot.dataset.raw) { bot.dataset.raw = ''; }
+      if (meta.textContent) { meta.textContent = ''; changed = true; }
+    } else if (t.status === 'error') {
+      const txt = '⚠ ' + (t.error || '出错了');
+      if (bot.textContent !== txt) { bot.textContent = txt; changed = true; }
+      if (bot.className !== 'msg bot err') { bot.className = 'msg bot err'; changed = true; }
+      if (meta.textContent) { meta.textContent = ''; changed = true; }
+    } else {
+      const answer = t.a || '';
+      if (bot.dataset.raw !== answer) {
+        bot.dataset.raw = answer;
+        renderRich(bot, answer);
+        changed = true;
+      }
+      if (bot.className !== 'msg bot') { bot.className = 'msg bot'; changed = true; }
+      const bits = [];
+      if (t.cost) bits.push('用时 ' + t.cost.toFixed(1) + ' 秒');
+      if (t.note) bits.push('⚠ ' + t.note);
+      const m = bits.join(' · ');
+      if (meta.textContent !== m) { meta.textContent = m; changed = true; }
+      if (wasPending) finishedFresh = true;      // 这一轮刚算完
+    }
+  }
+  // 服务端清空过（id 列表变短）就同步清 DOM
+  if (rendered.size !== turns.length) {
+    const ids = new Set(turns.map(t => t.id));
+    for (const [id, r] of [...rendered]) {
+      if (!ids.has(id)) { r.wrap.remove(); rendered.delete(id); }
+    }
+  }
+  syncEmpty(rendered.size);
+  turnMeta.textContent = rendered.size ? ('共 ' + rendered.size + ' 轮') : '';
+  if (changed) scrollDown(false);
+  // 新的一轮（刚发的问题）直接滚到底，别让用户以为没反应
+  if (appended) scrollDown(true);
+  // 回答刚回来的这一轮也滚到底，保证一眼能看到答案
+  if (finishedFresh) scrollDown(true);
+}
+
+let inFlight = false;
+async function poll(once) {
+  if (inFlight) return;            // 上一次还没回来就跳过，别把请求堆起来
+  inFlight = true;
+  try {
+    const s = await (await fetch('/state', {cache: 'no-store'})).json();
+    dot.style.background = s.ready ? '#22c55e' : '#f59e0b';
+    statusEl.classList.toggle('off', !s.ready && !s.busy);
+    statusText.textContent = s.busy ? '回答中…' : (s.ready ? '就绪' : '等待相机');
+    if (s.model_label) modelName.textContent = s.model_label;
+    const enOnly = s.backend === 'local' && s.model_type === 1;   // SmolVLM 系列只会英文
+    enTag.hidden = !enOnly;
+    busy = !!s.busy;
+    send.disabled = busy;
+    hint.classList.toggle('busy', busy);
+    hint.textContent = !s.ready ? '等待相机画面…'
+      : (s.busy ? '正在看图并回答…（可以切到别的页面，回来还在）'
+                : '每问一次都会重新看一帧画面；气泡上方的图就是这次送进去的那一帧。'
+                  + (s.backend === 'cloud' ? ' 当前用云端大模型。'
+                     : (enOnly ? ' 当前模型只支持英文，中文提问也会用英文回答；要中文请换 InternVL3-1B。' : '')));
+    renderChips(s.presets || []);
+    renderTurns(s.turns || []);
+  } catch (e) {
+    // 网络抖一下也继续轮询，绝不让页面停在那里等用户手动刷新
+    hint.textContent = '连接断开，正在重试…';
+    hint.classList.add('busy');
+  } finally {
+    inFlight = false;
+  }
+}
+
+async function ask() {
+  const text = q.value.trim();
+  if (!text) return;
+  q.value = '';
+  send.disabled = true;
+  try {
+    const r = await fetch('/ask', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({q: text})
+    });
+    const j = await r.json();
+    if (!r.ok || !j.ok) throw new Error(j.error || '发送失败');
+    await poll();              // 立刻把这一轮画出来（图片 + 思考中）
+  } catch (e) {
+    sys('出错了：' + e.message);
+  } finally {
+    send.disabled = false;
+    q.focus();
+  }
+}
+
+send.onclick = ask;
+q.addEventListener('keydown', e => { if (e.key === 'Enter' && !e.isComposing) ask(); });
+clearBtn.onclick = async () => {
+  await fetch('/reset', {method: 'POST'});
+  rendered.forEach(r => r.wrap.remove());
+  rendered = new Map();
+  msgs.innerHTML = '';
+  emptyEl = null;
+  syncEmpty(0);
+  turnMeta.textContent = '';
+};
+
+startCam();
+poll();
+setInterval(function () { poll(); }, 700);        // 固定节奏，异常也不会把定时器打断
+document.addEventListener('visibilitychange', function () {
+  if (!document.hidden) poll();                   // 切回来自动补上最新状态
+});
+window.addEventListener('focus', function () { poll(); });
+window.addEventListener('pageshow', function () { poll(); });
+</script></body></html>'''
+
+
+class ChatServer(Node):
+    def __init__(self):
+        super().__init__('vlm_chat_server')
+        self.declare_parameter('port', 8092)
+        self.declare_parameter('history_turns', 0)
+        self.declare_parameter('answer_timeout', 150.0)
+        self.declare_parameter('system_prompt', '你是一个中文视觉助手，请用简体中文回答。')
+        self.declare_parameter('model_type', 1)
+        self.declare_parameter('vit_model', '')
+        self.declare_parameter('gguf_model', '')
+        self.declare_parameter('llm_threads', 6)
+        self.declare_parameter('user_prompt', '')
+        self.declare_parameter('model_label', '')
+        self.declare_parameter('config_path', DEFAULT_CONFIG)
+
+        self.model_type = int(self.get_parameter('model_type').value)
+        self.vit = str(self.get_parameter('vit_model').value)
+        self.gguf = str(self.get_parameter('gguf_model').value)
+        self.llm_threads = int(self.get_parameter('llm_threads').value)
+        self.default_prompt = str(self.get_parameter('user_prompt').value)
+        self.config_path = str(self.get_parameter('config_path').value or DEFAULT_CONFIG)
+        # 网页标题上显示的模型名：控制器按配置里的模型传进来，没传就从文件名猜
+        label = str(self.get_parameter('model_label').value or '').strip()
+        if not label:
+            base = os.path.splitext(os.path.basename(self.gguf))[0]
+            label = base.split('-Q')[0].replace('_', ' ')
+        self.model_label = label
+
+        self.port = int(self.get_parameter('port').value)
+        self.history_turns = int(self.get_parameter('history_turns').value)
+        self.answer_timeout = float(self.get_parameter('answer_timeout').value)
+        self.system_prompt = str(self.get_parameter('system_prompt').value)
+
+        self.lock = threading.Lock()
+        self.cond = threading.Condition(self.lock)
+        self.busy = False
+        self.frame = None
+        self.frame_time = 0.0
+        self.frame_ver = 0        # 每来一帧 +1，MJPEG 用它等新帧
+        self.preview = b''        # 缩小后的预览图（640 宽），按版本缓存
+        self.preview_ver = -1
+        self.turns = []        # [{id, q, a, status, error, ts, cost, img, note}]
+        self.last_truncated = False
+        self.seq = 0
+        self.ready_sent = False
+
+        qos = QoSProfile(depth=5)
+        qos.reliability = ReliabilityPolicy.BEST_EFFORT
+        qos.history = HistoryPolicy.KEEP_LAST
+        self.create_subscription(CompressedImage, '/image', self.on_frame, qos)
+
+        # ---- 常驻推理引擎 ----
+        # 启动时把模型加载一次，之后每次提问只发「一帧图 + 一句问」，不再重新加载。
+        # 引擎起来（订阅出现）之前，卡片不算启动完成。
+        self.engine = None
+        self.engine_ready = threading.Event()
+        self.engine_lock = threading.Lock()
+        self.engine_cond = threading.Condition(self.engine_lock)
+        self.round_lines = []
+        self.round_ends = 0
+        self.round_active = False
+        self.round_done = False
+        self.emb_ready = 0
+        self.img_pub = self.create_publisher(Image, ENGINE_IMG, 10)
+        self.txt_pub = self.create_publisher(String, ENGINE_TXT, 10)
+        self.create_subscription(PerceptionTargets, ENGINE_AI, self.on_engine_embed, 10)
+
+        self.http = ThreadingHTTPServer(('0.0.0.0', self.port), make_handler(self))
+        threading.Thread(target=self.http.serve_forever, daemon=True).start()
+        self.get_logger().info('对话服务已启动: http://0.0.0.0:%d/' % self.port)
+        print('[vlm] 对话服务已启动: 端口 %d, 模型 %s (model_type=%d)'
+              % (self.port, os.path.basename(self.gguf), self.model_type), flush=True)
+        # 后端在启动时就定死：配置页把它改了也要重开卡片才生效
+        # （和语音那边一致：本地/云端是两个不同的进程）。
+        self.backend = (self.load_config().get('backend') or 'local').lower()
+        self._check_local_files()
+        if self.backend == 'local':
+            # 只有本地模型才在启动时把模型读进来；云端模式不碰本地文件
+            threading.Thread(target=self.start_engine, daemon=True).start()
+
+    def _check_local_files(self):
+        """本地模型文件缺失时，只有在用本地推理的情况下才算致命。"""
+        if self.backend != 'local':
+            return
+        for path, label in ((self.vit, '视觉塔'), (self.gguf, '语言模型')):
+            if not path or not os.path.isfile(path) or os.path.getsize(path) <= 0:
+                msg = '[vlm] 模型文件缺失（%s）: %s' % (label, path or '未配置')
+                print(msg, flush=True)
+                self.get_logger().error(msg)
+                raise SystemExit(2)
+
+    # ---------- 配置 ----------
+    def load_config(self):
+        try:
+            with open(self.config_path, encoding='utf-8') as fp:
+                data = json.load(fp)
+        except (OSError, ValueError):
+            return {}
+        vlm = data.get('vlm') or {}
+        presets = [str(x).strip() for x in (vlm.get('presets') or []) if str(x).strip()][:8]
+        return {
+            'backend': (vlm.get('backend') or 'local').lower(),
+            'cloud': vlm.get('cloud') or {},
+            'presets': presets or list(DEFAULT_PRESETS),
+            # 配置里改了人设就用配置的，没配就用启动参数里的默认值
+            'system_prompt': (vlm.get('system_prompt') or self.system_prompt),
+        }
+
+    def backend_label(self):
+        cfg = self.load_config()
+        if self.backend == 'cloud':
+            model = (cfg['cloud'].get('model') or '云端').strip()
+            return '云端 · ' + model
+        return self.model_label
+
+    # ---------- ROS ----------
+    def on_frame(self, msg):
+        if not msg.data:
+            return
+        with self.cond:
+            self.frame = bytes(msg.data)
+            self.frame_time = time.time()
+            self.frame_ver += 1
+            self.cond.notify_all()
+        self.maybe_ready()
+
+    # ---------- 预览 ----------
+    def preview_jpeg(self, frame, ver):
+        """预览图：相机 960x544 原图（45 KB）直接推太占带宽。
+        用 IMREAD_REDUCED_COLOR_2 半解码（960x544 -> 480x272，约 7 ms、16 KB），
+        同一帧只编一次。
+        """
+        with self.lock:
+            if self.preview_ver == ver and self.preview:
+                return self.preview
+        out = frame
+        try:
+            import cv2
+            import numpy as np
+            arr = cv2.imdecode(np.frombuffer(frame, np.uint8), cv2.IMREAD_REDUCED_COLOR_2)
+            if arr is not None:
+                h, w = arr.shape[:2]
+                if w > 640:      # 相机分辨率更高时再缩到 640
+                    arr = cv2.resize(arr, (640, max(1, int(round(h * 640.0 / w)))),
+                                     interpolation=cv2.INTER_AREA)
+                ok, buf = cv2.imencode('.jpg', arr, [int(cv2.IMWRITE_JPEG_QUALITY), 72])
+                if ok:
+                    out = buf.tobytes()
+        except Exception:
+            out = frame
+        with self.lock:
+            self.preview, self.preview_ver = out, ver
+        return out
+
+    # ---------- 提问 ----------
+    def start_ask(self, question):
+        with self.lock:
+            if self.busy:
+                return None, '上一次提问还在算，等它结束'
+            frame = self.frame
+            if not frame:
+                return None, '还没收到相机画面'
+            self.busy = True
+            self.seq += 1
+            turn = {'id': self.seq, 'q': question, 'a': '', 'status': 'pending',
+                    'error': '', 'ts': time.time(), 'cost': 0, 'img': frame, 'note': ''}
+            self.turns.append(turn)
+            del self.turns[:-MAX_TURNS]
+        threading.Thread(target=self._run_turn, args=(turn,), daemon=True).start()
+        return turn['id'], None
+
+    def _run_turn(self, turn):
+        question = turn['q']
+        print('[vlm] 提问: %s' % question, flush=True)
+        t0 = time.time()
+        try:
+            cfg = self.load_config()
+            prompt = self.build_prompt(question, turn)
+            if self.backend == 'cloud':
+                answer, truncated = self.run_cloud(turn['img'], prompt, cfg['cloud'])
+                error = None
+                if truncated:
+                    turn['note'] = '回答达到长度上限，可能不完整（配置里把「最大回答长度」调大）'
+            else:
+                answer, error = self.run_local(turn['img'], prompt)
+        except Exception as exc:                      # noqa: BLE001
+            answer, error = '', str(exc)
+        cost = time.time() - t0
+        answer = (answer or '').strip().rstrip('\ufffd').strip()
+        with self.lock:
+            self.busy = False
+            turn['cost'] = cost
+            if answer:
+                turn['status'] = 'done'
+                turn['a'] = answer
+            else:
+                turn['status'] = 'error'
+                turn['error'] = error or '模型没有给出回答（可能超时）'
+        if answer:
+            print('[vlm] 回答(%.1fs): %s' % (cost, answer), flush=True)
+        else:
+            print('[vlm] 失败(%.1fs): %s' % (cost, turn['error']), flush=True)
+
+    def build_prompt(self, question, turn=None):
+        with self.lock:
+            done = [(t['q'], t['a']) for t in self.turns
+                    if t.get('status') == 'done' and t['q'] != question]
+        if not done or self.history_turns <= 0:
+            return question
+        recent = done[-self.history_turns:]
+        ctx = '\n'.join('问：%s\n答：%s' % (q, a) for q, a in recent)
+        return '之前的对话：\n%s\n\n现在的问题：%s' % (ctx, question)
+
+    # ---------- 常驻推理引擎 ----------
+    def engine_cmd(self):
+        cfg = self.load_config()
+        return [
+            os.path.join(os.path.dirname(os.path.abspath(__file__)), 'run_hobot_llamacpp'),
+            '--ros-args',
+            '-p', 'feed_type:=1',          # 订阅图像 + 问题，进程常驻
+            '-p', 'is_shared_mem_sub:=0',
+            '-p', 'pre_infer:=0',
+            '-p', 'model_type:=%d' % self.model_type,
+            '-p', 'model_file_name:=%s' % self.vit,
+            '-p', 'llm_model_name:=%s' % self.gguf,
+            '-p', 'llm_threads:=%d' % self.llm_threads,
+            '-p', 'ros_img_sub_topic_name:=%s' % ENGINE_IMG,
+            '-p', 'ros_string_sub_topic_name:=%s' % ENGINE_TXT,
+            '-p', 'text_msg_pub_topic_name:=%s' % ENGINE_OUT,
+            '-p', 'ai_msg_pub_topic_name:=%s' % ENGINE_AI,
+            '-p', 'system_prompt:=%s' % cfg['system_prompt'],
+            '--log-level', 'warn',
+        ]
+
+    def start_engine(self):
+        """拉起常驻引擎；模型加载完（它开始订阅问题话题）之后才算就绪。"""
+        if not (self.vit and self.gguf):
+            return
+        try:
+            # 不脱离进程组：控制器停卡片时整组一起收走，不留孤儿
+            proc = subprocess.Popen(self.engine_cmd(), stdout=subprocess.PIPE,
+                                    stderr=subprocess.STDOUT, env=dict(os.environ))
+        except OSError as exc:
+            print('[vlm] 常驻引擎启动失败: %s' % exc, flush=True)
+            return
+        self.engine = proc
+        atexit.register(self.stop_engine)
+        threading.Thread(target=self.engine_pump, args=(proc,), daemon=True).start()
+        t0 = time.time()
+        while time.time() - t0 < 180:
+            if proc.poll() is not None:
+                print('[vlm] 常驻引擎退出，回退到每问起进程', flush=True)
+                return
+            try:
+                if self.count_subscribers(ENGINE_TXT) > 0:
+                    break
+            except Exception:                      # noqa: BLE001
+                pass
+            time.sleep(0.4)
+        else:
+            print('[vlm] 常驻引擎加载超时，回退到每问起进程', flush=True)
+            return
+        self.engine_ready.set()
+        print('[vlm] 模型已加载（%.1fs，常驻）' % (time.time() - t0), flush=True)
+        self.maybe_ready()
+
+    @staticmethod
+    def proc_cpu(pid):
+        """进程累计 CPU jiffies（100Hz）"""
+        try:
+            with open('/proc/%d/stat' % pid) as fp:
+                st = fp.read()
+        except OSError:
+            return 0
+        f = st[st.rfind(')') + 2:].split()
+        return int(f[11]) + int(f[12])
+
+    def stop_engine(self):
+        proc = self.engine
+        if proc is None or proc.poll() is not None:
+            return
+        try:
+            proc.terminate()
+            proc.wait(timeout=4)
+        except (OSError, subprocess.TimeoutExpired):
+            try:
+                proc.kill()
+            except OSError:
+                pass
+        self.engine_ready.clear()
+
+    def engine_pump(self, proc):
+        """把引擎 stdout 里的回答文字按行收进本轮缓冲（字节级解码，中文不会碎）。"""
+        dec = codecs.getincrementaldecoder('utf-8')('replace')
+        buf = ''
+        try:
+            while True:
+                chunk = proc.stdout.read1(4096)
+                if not chunk:
+                    break
+                buf += dec.decode(chunk)
+                while '\n' in buf:
+                    line, buf = buf.split('\n', 1)
+                    s = line.strip()
+                    if not s:
+                        continue
+                    if s == '__VLM_DONE__':
+                        # 引擎这一轮答完了（包装脚本在大模型 perf 行打的标记）
+                        with self.engine_cond:
+                            if self.round_active:
+                                self.round_active = False
+                                self.round_done = True
+                                self.engine_cond.notify_all()
+                        continue
+                    if 'Inserting image embedding' in s:
+                        continue
+                    low = s.lower()
+                    if 'fail' in low or s.startswith('[ERROR]'):
+                        print('[vlm] 引擎错误: %s' % s[:200], flush=True)
+                        continue
+                    if s.startswith('[WARN]') or s.startswith('[INFO]') or s.startswith('[vlm]'):
+                        continue
+                    with self.engine_cond:
+                        if not self.round_active:
+                            continue
+                        self.round_lines.append(s)
+                    print('[vlm] %s' % s, flush=True)
+        finally:
+            with self.engine_cond:
+                self.round_active = False
+                self.round_done = True
+                self.engine_cond.notify_all()
+
+    def on_engine_embed(self, msg):
+        """视觉编码（BPU）出结果的信号：看到它就可以发问题了。"""
+        with self.engine_cond:
+            self.emb_ready += 1
+            self.engine_cond.notify_all()
+
+    def ask_local(self, frame, prompt):
+        """走常驻引擎答一轮；引擎没起来时返回 None（调用方回退到每问起进程）。"""
+        proc = self.engine
+        if proc is None or proc.poll() is not None or not self.engine_ready.is_set():
+            return None
+        img = cv2.imdecode(np.frombuffer(frame, np.uint8), cv2.IMREAD_COLOR)
+        if img is None:
+            return None
+        with self.engine_cond:
+            self.round_lines = []
+            self.round_ends = 0
+            self.round_active = True
+            self.round_done = False
+            self.emb_ready = 0
+        msg = Image()
+        msg.header.stamp = self.get_clock().now().to_msg()
+        msg.height, msg.width = img.shape[:2]
+        msg.encoding = 'bgr8'
+        msg.step = int(img.strides[0])
+        msg.data = img.tobytes()
+        self.img_pub.publish(msg)
+        # 等视觉编码（BPU）跑完：这段 CPU 几乎是 0（纯 NPU 算），
+        # 编码一结束 llama 立刻开始 prefill，CPU 会跳到 2~6 核。
+        # ai_msgs 那条“编码完成”的话题这版节点不发，所以用 CPU 起来当信号。
+        t_img = time.time()
+        while time.time() - t_img < 15.0:
+            if proc.poll() is not None:
+                break
+            before = self.proc_cpu(proc.pid)
+            time.sleep(0.12)
+            used = (self.proc_cpu(proc.pid) - before) / 100.0 / 0.12 * 100.0
+            if used > 120.0:
+                break
+        question = String()
+        question.data = prompt
+        self.txt_pub.publish(question)
+        deadline = time.time() + self.answer_timeout
+        with self.engine_cond:
+            while not self.round_done and time.time() < deadline:
+                self.engine_cond.wait(0.5)
+            lines = list(self.round_lines)
+            done = self.round_done
+        time.sleep(0.3)                            # 让管道里剩下的字先落下来
+        if proc.poll() is not None:
+            self.engine_ready.clear()
+        answer = '\n'.join(lines).strip()
+        if answer:
+            return answer, None
+        return '', None if done else '超时'
+
+    def maybe_ready(self):
+        """画面有了 + 模型加载完，才算「启动成功」。"""
+        with self.lock:
+            if self.ready_sent:
+                return
+            if self.frame is None:
+                return
+            if self.backend == 'local' and not self.engine_ready.is_set():
+                return
+            self.ready_sent = True
+        print('[vlm] 对话服务已就绪', flush=True)
+        self.get_logger().info('对话服务已就绪')
+
+    # ---------- 本地推理 ----------
+    def run_local(self, frame, prompt):
+        tmp = SHOT + '.part'
+        with open(tmp, 'wb') as f:
+            f.write(frame)
+        os.replace(tmp, SHOT)
+        result = self.ask_local(frame, prompt)
+        if result is not None:
+            return result
+        return self.run_model(SHOT, prompt)
+
+    def run_model(self, image_path, prompt):
+        cmd = [
+            os.path.join(os.path.dirname(os.path.abspath(__file__)), 'run_hobot_llamacpp'),
+            '--ros-args',
+            '-p', 'feed_type:=0',
+            '-p', 'model_type:=%d' % self.model_type,
+            '-p', 'image:=%s' % image_path,
+            '-p', 'user_prompt:=%s' % prompt,
+            '-p', 'model_file_name:=%s' % self.vit,
+            '-p', 'llm_model_name:=%s' % self.gguf,
+            '-p', 'llm_threads:=%d' % self.llm_threads,
+            '-p', 'system_prompt:=%s' % self.load_config()['system_prompt'],
+            '--log-level', 'warn',
+        ]
+        env = dict(os.environ)
+        proc = subprocess.Popen(
+            cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            env=env, start_new_session=True)
+        dec = codecs.getincrementaldecoder('utf-8')('replace')
+        lines = []
+        errors = []
+        # SmolVLM 加载视觉嵌入时会打印 "Inserting image embedding"，用它当回答起点；
+        # InternVL 没有这条日志，直接从头收（噪声行由包装脚本和下面的前缀过滤掉）
+        started = self.model_type != 1
+        deadline = time.time() + self.answer_timeout
+        buf = ''
+        try:
+            while True:
+                chunk = proc.stdout.read1(4096)
+                if not chunk:
+                    break
+                buf += dec.decode(chunk)
+                while '\n' in buf:
+                    line, buf = buf.split('\n', 1)
+                    s = line.strip()
+                    if not s:
+                        continue
+                    if 'Inserting image embedding' in s:
+                        started = True
+                        continue
+                    if s == '__VLM_DONE__':
+                        return '\n'.join(lines).strip(), None
+                    if ('fail' in s.lower() or s.startswith('[ERROR]')):
+                        errors.append(s)
+                        print('[vlm] 错误: %s' % s[:200], flush=True)
+                        continue
+                    if not started:
+                        continue
+                    if s.startswith('[WARN]') or s.startswith('[vlm]') or s.startswith('[INFO]'):
+                        continue
+                    lines.append(s)
+                    print('[vlm] %s' % s, flush=True)
+                if time.time() > deadline:
+                    return '\n'.join(lines).strip(), '超时' if not lines else None
+        finally:
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except OSError:
+                    pass
+        if lines:
+            return '\n'.join(lines).strip(), None
+        if errors:
+            detail = errors[-1]
+            joined = '\n'.join(errors)
+            if ('BPUMemAllocFail' in joined or 'Load model' in joined
+                    or 'Model init failed' in joined):
+                return '', ('模型太大，板子的 BPU 内存装不下（ION 堆只有 %d MB，'
+                            'InternVL 这类模型要 700 MB 以上）。换回 SmolVLM2 系列即可。'
+                            % _ion_mb())
+            return '', '模型启动失败：%s' % detail[:160]
+        return '', '模型没有输出（可能进程异常退出）'
+
+    # ---------- 云端推理 ----------
+    def cloud_endpoint(self, cloud):
+        base = (cloud.get('base_url') or '').strip()
+        if not base:
+            raise RuntimeError('云端接口地址没填（配置 → 视觉问答 → 云端大模型）')
+        if base.endswith('/chat/completions'):
+            return base
+        return base.rstrip('/') + '/chat/completions'
+
+    def run_cloud(self, frame, prompt, cloud):
+        model = (cloud.get('model') or '').strip()
+        if not model:
+            raise RuntimeError('云端模型名没填（例如 gpt-4o-mini / qwen-vl-max）')
+        b64 = base64.b64encode(frame).decode('ascii')
+        messages = [{'role': 'system', 'content': self.load_config()['system_prompt']},
+                    {'role': 'user', 'content': [
+                        {'type': 'text', 'text': prompt},
+                        {'type': 'image_url',
+                         'image_url': {'url': 'data:image/jpeg;base64,' + b64}}]}]
+        # 推理型模型（如 deepseek-flash）会先花 token 思考，预算给小了会：
+        #   - 只返回 reasoning_content，content 是空的；
+        #   - 或者正文写到一半 finish_reason=length 被截断。
+        # 所以遇到这两种情况自动翻倍预算重试（最多两轮，封顶 8192）。
+        budget = int(cloud.get('max_tokens') or 4096)
+        best = ''
+        for attempt in range(3):
+            res = self.cloud_chat(cloud, messages, max_tokens=budget)
+            content = res.get('content') or ''
+            finish = res.get('finish') or ''
+            if content:
+                best = content
+            cut = finish == 'length'
+            empty_thinking = (not content) and res.get('reasoning')
+            if content and not cut:
+                return content, False
+            if attempt < 2 and (cut or empty_thinking) and budget < 8192:
+                budget = min(8192, budget * 2)
+                print('[vlm] 云端回答%s，加大预算重试：max_tokens=%d'
+                      % ('被截断' if cut else '只有思考内容', budget), flush=True)
+                continue
+            break
+        if best:
+            return best, bool(finish == 'length')
+        raise RuntimeError('云端只返回了思考内容、没有正文（finish_reason=%s，'
+                           '是推理型模型吗？把「最大回答长度」调大再试）' % (finish or '空'))
+
+    def cloud_chat(self, cloud, messages, max_tokens=None):
+        url = self.cloud_endpoint(cloud)
+        timeout = float(cloud.get('timeout') or 60)
+        payload = {'model': (cloud.get('model') or '').strip(), 'messages': messages,
+                   'max_tokens': int(max_tokens or cloud.get('max_tokens') or 4096),
+                   'temperature': 0.2, 'stream': False}
+        headers = {'Content-Type': 'application/json', 'User-Agent': 'MagicBox/1.0'}
+        key = (cloud.get('api_key') or '').strip()
+        if key:
+            headers['Authorization'] = 'Bearer ' + key
+        req = urllib.request.Request(
+            url, data=json.dumps(payload).encode('utf-8'), headers=headers, method='POST')
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                data = json.loads(resp.read().decode('utf-8', 'replace'))
+        except urllib.error.HTTPError as exc:
+            body = exc.read().decode('utf-8', 'replace')[:200]
+            raise RuntimeError('云端返回 HTTP %s：%s' % (exc.code, body))
+        except urllib.error.URLError as exc:
+            raise RuntimeError('连不上云端接口：%s' % exc.reason)
+        except ValueError:
+            raise RuntimeError('云端返回的不是 JSON，检查接口地址是不是 /v1 兼容接口')
+        choices = data.get('choices') or []
+        if not choices:
+            raise RuntimeError('云端返回里没有 choices：%s' % str(data)[:200])
+        choice = choices[0]
+        msg = choice.get('message') or {}
+        content = msg.get('content')
+        if isinstance(content, list):
+            content = ''.join(part.get('text', '') for part in content
+                              if isinstance(part, dict))
+        return {'content': (content or '').strip(),
+                'reasoning': (msg.get('reasoning_content') or '').strip(),
+                'finish': choice.get('finish_reason') or '',
+                'usage': data.get('usage') or {}}
+
+    def cloud_test(self, cloud):
+        res = self.cloud_chat(
+            cloud, [{'role': 'user', 'content': '只回复两个字：连通'}], max_tokens=256)
+        if res.get('content'):
+            return res['content']
+        if res.get('reasoning'):
+            return '连通（该模型是推理型，返回的是思考内容）'
+        return '连通（返回空内容，finish_reason=%s）' % (res.get('finish') or '空')
+
+    # ---------- 状态 ----------
+    def state(self):
+        with self.lock:
+            turns = [{'id': t['id'], 'q': t['q'], 'a': t['a'], 'status': t['status'],
+                      'error': t['error'], 'ts': t['ts'], 'cost': t['cost'],
+                      'note': t.get('note') or '',
+                      'has_img': bool(t.get('img'))} for t in self.turns]
+            ready = self.frame is not None
+            busy = self.busy
+        cfg = self.load_config()
+        return {'ready': ready, 'busy': busy, 'turns': turns,
+                'presets': cfg['presets'],
+                'system_prompt': cfg['system_prompt'],
+                'model': os.path.basename(self.gguf),
+                'model_label': self.backend_label(),
+                'gguf': self.gguf, 'model_type': self.model_type,
+                'backend': self.backend,
+                'cloud_model': (cfg['cloud'].get('model') or ''),
+                'cloud_ready': bool(cfg['cloud'].get('base_url')
+                                    and cfg['cloud'].get('model'))}
+
+
+def make_handler(server):
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def _send(self, code, body, ctype='application/json'):
+            data = body if isinstance(body, bytes) else json.dumps(body, ensure_ascii=False).encode()
+            self.send_response(code)
+            self.send_header('Content-Type', ctype + '; charset=utf-8')
+            self.send_header('Content-Length', str(len(data)))
+            self.send_header('Cache-Control', 'no-store')
+            self.end_headers()
+            self.wfile.write(data)
+
+        def do_GET(self):
+            if self.path == '/' or self.path.startswith('/index'):
+                html = PAGE.replace('{{MODEL}}', html_escape(server.backend_label()))
+                return self._send(200, html.encode(), 'text/html')
+            if self.path.startswith('/stream.mjpg'):
+                return self.stream_mjpeg()
+            if self.path.startswith('/frame.jpg'):
+                with server.lock:
+                    frame = server.frame
+                if not frame:
+                    return self._send(404, b'', 'image/jpeg')
+                return self._send(200, frame, 'image/jpeg')
+            if self.path.startswith('/shot/'):
+                try:
+                    tid = int(self.path.split('/shot/')[1].split('.')[0])
+                except (IndexError, ValueError):
+                    return self._send(404, b'', 'image/jpeg')
+                with server.lock:
+                    img = next((t.get('img') for t in server.turns if t['id'] == tid), None)
+                if not img:
+                    return self._send(404, b'', 'image/jpeg')
+                return self._send(200, img, 'image/jpeg')
+            if self.path.startswith('/state'):
+                return self._send(200, server.state())
+            return self._send(404, {'ok': False, 'error': 'not found'})
+
+        def stream_mjpeg(self):
+            self.send_response(200)
+            self.send_header('Content-Type', 'multipart/x-mixed-replace; boundary=frame')
+            self.send_header('Cache-Control', 'no-store')
+            self.send_header('Connection', 'close')
+            self.end_headers()
+            last = -1
+            next_t = 0.0
+            try:
+                while True:
+                    with server.cond:
+                        server.cond.wait_for(lambda: server.frame_ver != last, timeout=3.0)
+                        ver, frame = server.frame_ver, server.frame
+                    if frame is None or ver == last:
+                        continue
+                    wait = next_t - time.time()
+                    if wait > 0:
+                        time.sleep(min(wait, 0.2))
+                    last = ver
+                    jpeg = server.preview_jpeg(frame, ver)
+                    self.wfile.write(b'--frame\r\nContent-Type: image/jpeg\r\n'
+                                     b'Content-Length: ' + str(len(jpeg)).encode()
+                                     + b'\r\n\r\n' + jpeg + b'\r\n')
+                    self.wfile.flush()
+                    next_t = max(next_t, time.time()) + 1.0 / 15.0   # 最多 15 fps
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                pass
+
+        def do_POST(self):
+            length = int(self.headers.get('Content-Length') or 0)
+            raw = self.rfile.read(length) if length else b''
+            try:
+                payload = json.loads(raw.decode('utf-8')) if raw else {}
+            except ValueError:
+                payload = {}
+            if self.path.startswith('/reset'):
+                with server.lock:
+                    server.turns = []
+                return self._send(200, {'ok': True})
+            if self.path.startswith('/cloud-test'):
+                cloud = payload.get('cloud') or server.load_config()['cloud']
+                try:
+                    reply = server.cloud_test(cloud)
+                except Exception as exc:              # noqa: BLE001
+                    return self._send(200, {'ok': False, 'error': str(exc)})
+                return self._send(200, {'ok': True, 'reply': reply})
+            if self.path.startswith('/ask'):
+                question = (payload.get('q') or '').strip()
+                if not question:
+                    return self._send(400, {'ok': False, 'error': '问题不能为空'})
+                tid, error = server.start_ask(question)
+                if tid is None:
+                    return self._send(503, {'ok': False, 'error': error})
+                return self._send(200, {'ok': True, 'id': tid})
+            return self._send(404, {'ok': False, 'error': 'not found'})
+
+    return Handler
+
+
+def main():
+    rclpy.init()
+    node = ChatServer()
+    try:
+        rclpy.spin(node)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        node.destroy_node()
+        rclpy.shutdown()
+
+
+if __name__ == '__main__':
+    main()

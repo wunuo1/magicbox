@@ -1,0 +1,590 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<meta name="theme-color" content="#ffffff" />
+<title>地瓜 · 语音对话</title>
+<style>
+  :root {
+    /* 地瓜品牌橙 + 白底：强调色只有橙，文字用暖黑，分隔线用极浅暖灰 */
+    --bg: #ffffff;
+    --bg-soft: #f8f4ef;
+    --card: #ffffff;
+    --card-soft: #fbf7f2;
+    --line: #ece3d8;
+    --fg: #2b1e14;
+    --fg-dim: #857263;
+    --brand: #f97316;
+    --brand-2: #ea580c;
+    --brand-deep: #c2410c;
+    --user: #f97316;
+    --bot: #16a34a;
+    --warn: #d97706;
+    --err: #dc2626;
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body {
+    background: radial-gradient(1100px 520px at 12% -12%, #fff4e8 0%, var(--bg) 62%) fixed;
+    color: var(--fg);
+    font: 16px/1.6 -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans SC",
+          "PingFang SC", "Microsoft YaHei", sans-serif;
+    display: flex;
+    flex-direction: column;
+  }
+  header {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 14px 20px;
+    border-bottom: 1px solid var(--line);
+    background: rgba(255, 255, 255, .84);
+    backdrop-filter: blur(8px);
+    position: sticky;
+    top: 0;
+    z-index: 5;
+  }
+  .brand { display: flex; align-items: center; gap: 10px; font-weight: 600; letter-spacing: .3px; }
+  .logo {
+    width: 30px; height: 30px; border-radius: 9px;
+    background: linear-gradient(135deg, #fb923c, #ea580c);
+    box-shadow: 0 4px 14px rgba(249, 115, 22, .35);
+    display: grid; place-items: center; font-size: 16px;
+  }
+  .sub { color: var(--fg-dim); font-size: 13px; font-weight: 400; }
+  .grow { flex: 1; }
+  .pill {
+    display: inline-flex; align-items: center; gap: 7px;
+    padding: 5px 12px; border-radius: 999px;
+    background: var(--card); border: 1px solid var(--line);
+    font-size: 13px; color: var(--fg-dim); white-space: nowrap;
+  }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--err); }
+  .dot.on { background: var(--bot); box-shadow: 0 0 0 4px rgba(22,163,74,.14); }
+  .dot.busy { background: var(--warn); box-shadow: 0 0 0 4px rgba(217,119,6,.14); }
+  button {
+    background: var(--card); color: #6b5a4c;
+    border: 1px solid var(--line); border-radius: 10px;
+    padding: 7px 13px; font-size: 13px; cursor: pointer;
+    transition: .15s;
+  }
+  button:hover { color: var(--fg); border-color: #e0cbb6; background: var(--card-soft); }
+  button.cut {
+    background: #fff7ed; color: var(--brand-deep);
+    border-color: #fdba74; font-weight: 600;
+  }
+  button.cut:hover { background: #ffedd5; border-color: var(--brand); color: var(--brand-2); }
+  button.cut:disabled { opacity: .55; cursor: default; }
+  main { flex: 1; overflow-y: auto; padding: 24px 20px 8px; scroll-behavior: smooth; }
+  .wrap { max-width: 860px; margin: 0 auto; display: flex; flex-direction: column; gap: 18px; }
+  .row { display: flex; gap: 10px; align-items: flex-end; }
+  .row.me { flex-direction: row-reverse; }
+  .avatar {
+    width: 34px; height: 34px; border-radius: 50%; flex: none;
+    display: grid; place-items: center; font-size: 15px;
+    background: var(--card); border: 1px solid var(--line);
+  }
+  .row.me .avatar { background: rgba(249,115,22,.10); border-color: rgba(249,115,22,.42); }
+  .col { max-width: min(76%, 620px); }
+  .who { font-size: 12px; color: var(--fg-dim); margin: 0 4px 5px; }
+  .row.me .who { text-align: right; }
+  .bubble {
+    padding: 11px 15px; border-radius: 16px; white-space: pre-wrap; word-break: break-word;
+    background: var(--bg-soft); border: 1px solid #efe6da;
+  }
+  .row.me .bubble {
+    background: linear-gradient(180deg, #f97316, #dc4f05);
+    border-color: #f97316; color: #fff; border-bottom-right-radius: 5px;
+    font-weight: 500;
+  }
+  .row.bot .bubble { border-bottom-left-radius: 5px; }
+  .bubble:empty::after {
+    content: "▍"; animation: blink 1s steps(2, start) infinite;
+    color: var(--fg-dim);
+  }
+  @keyframes blink { 50% { opacity: 0 } }
+  .meta { margin: 5px 4px 0; font-size: 11px; color: #8f7f70; }
+  /* 回复气泡里的耗时：识别 / 大模型 / 播报 */
+  .cost {
+    display: flex; flex-wrap: wrap; gap: 4px 10px; margin: 6px 4px 0;
+    font-size: 11px; color: #9c8b7b; font-variant-numeric: tabular-nums;
+  }
+  .cost b { font-weight: 600; color: #6f5c4b; }
+  .cost .bad { color: var(--warn); }
+  .row.me .meta { text-align: right; }
+  .empty {
+    margin: 12vh auto 0; text-align: center; color: var(--fg-dim); max-width: 460px;
+  }
+  .empty .big { font-size: 46px; margin-bottom: 10px; }
+  .empty h2 { color: var(--fg); font-size: 18px; font-weight: 600; margin: 0 0 8px; }
+  .empty p { margin: 6px 0; font-size: 14px; }
+  .empty p.dim { font-size: 12.5px; opacity: .75; margin-top: 12px; }
+  code {
+    background: var(--card); border: 1px solid var(--line);
+    padding: 1px 7px; border-radius: 6px; font-size: 13px; color: #8a4a17;
+  }
+  footer {
+    padding: 10px 20px 16px; text-align: center;
+    font-size: 12px; color: #8f7f70;
+  }
+  /* 扬声器音量：voicehat 的功放没有 ALSA 音量控件，走软件增益，拖动即时生效 */
+  .vol {
+    display: flex; align-items: center; gap: 8px;
+    padding: 3px 10px 3px 6px; border-radius: 999px;
+    background: var(--card); border: 1px solid var(--line);
+  }
+  .vol-btn {
+    width: 26px; height: 26px; padding: 0; border: 0; background: transparent;
+    font-size: 15px; line-height: 1; color: var(--fg); cursor: pointer;
+  }
+  .vol-btn:hover { color: var(--brand-2); }
+  .vol input[type=range] { width: 104px; accent-color: var(--brand-2); cursor: pointer; }
+  .vol-num {
+    font-size: 12px; color: var(--fg-dim); min-width: 22px; text-align: right;
+    font-variant-numeric: tabular-nums;
+  }
+  /* 声音条：音色/语速/音调，改完下一句话就生效（/api/tts -> /tts_config） */
+  .snd {
+    display: flex; align-items: center; gap: 14px; flex-wrap: wrap;
+    padding: 9px 20px; border-bottom: 1px solid var(--line);
+    background: var(--card-soft); font-size: 13px; color: var(--fg-dim);
+  }
+  .snd label { display: flex; align-items: center; gap: 7px; white-space: nowrap; }
+  .snd select {
+    background: var(--card); color: var(--fg); border: 1px solid var(--line);
+    border-radius: 8px; padding: 4px 8px; font-size: 13px; cursor: pointer;
+  }
+  .snd input[type=range] { width: 88px; accent-color: var(--brand-2); cursor: pointer; }
+  .snd .num {
+    min-width: 22px; text-align: right; color: var(--fg);
+    font-variant-numeric: tabular-nums;
+  }
+  .snd .chk input { accent-color: var(--brand-2); cursor: pointer; }
+  .snd-note { color: #a08a72; font-size: 12px; }
+  .snd.off { opacity: .45; pointer-events: none; }
+  /* 断句条：说完后静默多久算一句话（VAD 的 end_silence_ms），改完下一句就按新值断 */
+  .vad {
+    display: flex; align-items: center; gap: 12px; flex-wrap: wrap;
+    padding: 8px 20px; border-bottom: 1px solid var(--line);
+    background: #fffdfb; font-size: 13px; color: var(--fg-dim);
+  }
+  .vad-label { font-weight: 600; color: var(--fg); white-space: nowrap; }
+  .vad input[type=range] { width: 170px; accent-color: var(--brand-2); cursor: pointer; }
+  .vad-num {
+    min-width: 62px; font-weight: 650; color: var(--brand-2);
+    font-variant-numeric: tabular-nums;
+  }
+  .vad-note { color: #a08a72; font-size: 12px; }
+  ::-webkit-scrollbar { width: 9px; }
+  ::-webkit-scrollbar-track { background: transparent; }
+  ::-webkit-scrollbar-thumb { background: #e6d9cb; border-radius: 6px; }
+  @media (max-width: 560px) {
+    main { padding: 16px 12px 4px; }
+    .col { max-width: 84%; }
+    .sub { display: none; }
+    .vol input[type=range] { width: 64px; }
+    .snd { padding: 8px 12px; gap: 10px; }
+    .snd input[type=range] { width: 58px; }
+    .snd-note { display: none; }
+    .vad { padding: 8px 12px; gap: 10px; }
+    .vad input[type=range] { width: 108px; }
+    .vad-note { display: none; }
+  }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand"><div class="logo">🍠</div><span>地瓜 · 语音对话</span></div>
+  <div class="sub">ASR 识别 / LLM 回复 实时显示</div>
+  <div class="grow"></div>
+  <span class="pill"><span class="dot" id="dot"></span><span id="status">连接中…</span></span>
+  <div class="vol" title="扬声器音量（0 = 静音，拖一下立刻生效）">
+    <button class="vol-btn" id="volBtn" aria-label="静音">🔊</button>
+    <input id="vol" type="range" min="0" max="100" step="1" value="100" aria-label="扬声器音量">
+    <span class="vol-num" id="volNum">100</span>
+  </div>
+  <button class="cut" id="cut" title="立刻停下正在播的话，然后可以接着说">打断</button>
+  <button id="clear">清空</button>
+</header>
+
+<div class="snd" id="snd">
+  <label>音色<select id="vcn"></select></label>
+  <label>语速<input id="speed" type="range" min="1" max="100" step="1"><span class="num" id="speedNum">75</span></label>
+  <label>音调<input id="pitch" type="range" min="1" max="100" step="1"><span class="num" id="pitchNum">80</span></label>
+  <span class="snd-note" id="sndNote"></span>
+</div>
+
+<div class="vad" title="说完后静默多久算一句话：调大更能容忍停顿（出字更慢），调小更灵敏（容易把一句切成两半）">
+  <span class="vad-label">断句时间</span>
+  <input id="vad" type="range" min="100" max="2000" step="10" value="250" aria-label="断句时间（毫秒）">
+  <span class="vad-num" id="vadNum">250 ms</span>
+  <span class="vad-note">说完后静默多久算一句话：调大更能容忍停顿（出字更慢），调小更灵敏（容易把一句切成两半）</span>
+</div>
+
+<main id="main">
+  <div class="wrap" id="list"></div>
+</main>
+
+<footer id="foot">等待对话…</footer>
+
+<script>
+const API = '/api/state';
+const list = document.getElementById('list');
+const main = document.getElementById('main');
+const dot = document.getElementById('dot');
+const statusEl = document.getElementById('status');
+const foot = document.getElementById('foot');
+const clearBtn = document.getElementById('clear');
+
+let lastVersion = -1;
+let lastCount = -1;
+let online = false;
+
+function esc(s) {
+  return (s || '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+
+function nearBottom() {
+  return main.scrollHeight - main.scrollTop - main.clientHeight < 90;
+}
+
+function emptyState() {
+  return `<div class="empty">
+    <div class="big">🎙️</div>
+    <h2>还没有对话</h2>
+    <p>对着设备说 <code>你好地瓜</code> 唤醒后提问，</p>
+    <p>这里会实时显示识别到的文字和它的回答。</p>
+    <p class="dim">刚启动时思必驰识别还在后台加载（约 1~2 分钟），这段时间说话不会有反应。</p>
+  </div>`;
+}
+
+// 耗时：识别（ASR 引擎解码）· 大模型（首字/总）· 播报（文字到第一声）
+function fmtMs(ms) {
+  if (ms === null || ms === undefined || ms < 0) return '';
+  return (ms / 1000).toFixed(ms < 10000 ? 2 : 1) + 's';
+}
+function costLine(t) {
+  const parts = [];
+  // 引擎口径 {n: 本轮生成 token 数, ms: 解码耗时, pn/pms: prefill token/耗时}
+  const pf = t.perf || null;
+  const engTps = (pf && pf.n > 0 && pf.ms > 50) ? pf.n / (pf.ms / 1000) : 0;
+  const ppTps  = (pf && pf.pn > 0 && pf.pms > 50) ? pf.pn / (pf.pms / 1000) : 0;
+  if (t.asr_ms) {
+    parts.push(`<span>识别 <b>${fmtMs(t.asr_ms)}</b>`
+      + (t.asr_audio_ms ? ` <span class="dim">(${(t.asr_audio_ms / 1000).toFixed(1)}s 语音)</span>` : '')
+      + `</span>`);
+  }
+  if (t.llm_ms) {
+    // 有引擎口径就用引擎的（和 llama-bench 同源）；否则退回端到端估计
+    const gen_ms = (t.llm_total_ms || 0) - t.llm_ms;
+    const tps = engTps || ((t.tokens > 0 && gen_ms > 50) ? t.tokens / (gen_ms / 1000) : 0);
+    if (tps > 0) {
+      parts.push(`<span>大模型 <b>${tps >= 10 ? tps.toFixed(0) : tps.toFixed(1)} tok/s</b>`
+        + ` <span class="dim">(首字 ${fmtMs(t.llm_ms)})</span></span>`);
+    } else {
+      parts.push(`<span>大模型 <b>${fmtMs(t.llm_ms)}</b>`
+        + (t.llm_total_ms && t.llm_total_ms > t.llm_ms + 80
+            ? ` <span class="dim">(全句 ${fmtMs(t.llm_total_ms)})</span>` : '')
+        + `</span>`);
+    }
+  }
+  if (t.tts_ms > 0) {
+    parts.push(`<span class="${t.tts_ms > 1500 ? 'bad' : ''}">播报 <b>${fmtMs(t.tts_ms)}</b></span>`);
+  }
+  if (!parts.length) return '';
+  const tip = '识别=ASR 解码耗时；大模型=tok/s（'
+    + (engTps > 0 ? 'llama.cpp 引擎口径：本轮生成 token 数 ÷ 解码耗时' : '端到端出字速度')
+    + '，括号里是首字延迟）'
+    + (pf ? `；本轮生成 ${pf.n} token / ${(pf.ms / 1000).toFixed(1)}s 解码`
+          + (ppTps > 0 ? `，prefill ${ppTps.toFixed(1)} tok/s（${pf.pn} token / ${(pf.pms / 1000).toFixed(1)}s）` : '')
+          : '')
+    + '；播报=文字到第一声';
+  return `<div class="cost" title="${tip}">${parts.join('')}</div>`;
+}
+
+function render(state) {
+  const turns = state.turns || [];
+  const stick = nearBottom();
+
+  if (!turns.length) {
+    if (lastCount !== 0) list.innerHTML = emptyState();
+  } else {
+    const html = turns.map(t => {
+      const me = t.asr
+        ? `<div class="row me">
+             <div class="avatar">🧑</div>
+             <div class="col">
+               <div class="who">识别到的语音</div>
+               <div class="bubble">${esc(t.asr)}</div>
+               <div class="meta">${esc(t.ts)}</div>
+             </div>
+           </div>` : '';
+      const bot = (t.reply || !t.done)
+        ? `<div class="row bot">
+             <div class="avatar">🍠</div>
+             <div class="col">
+               <div class="who">地瓜</div>
+               <div class="bubble">${esc(t.reply)}</div>
+               ${costLine(t)}
+               <div class="meta">${esc(t.ts)}${t.done ? '' : ' · 正在回答…'}</div>
+             </div>
+           </div>` : '';
+      return me + bot;
+    }).join('');
+    list.innerHTML = `<div class="empty" style="display:none"></div>` + html;
+  }
+
+  lastCount = turns.length;
+  if (stick) main.scrollTop = main.scrollHeight;
+
+  const last = turns[turns.length - 1];
+  if (!last) {
+    foot.textContent = '等待对话…';
+  } else if (!last.done) {
+    foot.textContent = last.reply ? '正在回答…' : '已识别，等待回答…';
+  } else {
+    foot.textContent = '共 ' + turns.length + ' 轮对话';
+  }
+
+  const busy = !!state.open;
+  dot.className = 'dot ' + (busy ? 'busy' : 'on');
+  statusEl.textContent = busy ? '对话中' : '已连接';
+}
+
+async function poll() {
+  try {
+    const r = await fetch(API, {cache: 'no-store'});
+    if (!r.ok) throw new Error(r.status);
+    const state = await r.json();
+    if (!online) { online = true; }
+    // 思必驰识别还在后台加载（约 100 秒）：明确告诉用户现在是聋的，别白喊
+    const loading = state.asr_ready === false;
+    document.body.classList.toggle('asr-loading', loading);
+    if (loading) {
+      foot.textContent = '识别引擎加载中（约 50 秒），就绪后会先说一句开场白，听到再说';
+    } else if (foot.textContent.indexOf('识别引擎加载中') === 0) {
+      foot.textContent = '等待对话…';
+    }
+    if (state.version !== lastVersion) {
+      lastVersion = state.version;
+      render(state);
+    } else {
+      const busy = !!state.open;
+      dot.className = 'dot ' + (busy ? 'busy' : 'on');
+      statusEl.textContent = busy ? '对话中' : '已连接';
+    }
+  } catch (e) {
+    if (online || statusEl.textContent !== '连接断开') {
+      online = false;
+      dot.className = 'dot';
+      statusEl.textContent = '连接断开';
+      foot.textContent = '页面与服务端断开，正在重试…';
+    }
+  }
+}
+
+clearBtn.addEventListener('click', async () => {
+  if (!confirm('清空当前页面上的对话记录？')) return;
+  await fetch('/api/clear', {method: 'POST'});
+  lastVersion = -1;
+  lastCount = -1;
+  poll();
+});
+
+const cutBtn = document.getElementById('cut');
+cutBtn.addEventListener('click', async () => {
+  cutBtn.disabled = true;
+  try {
+    const r = await fetch('/api/interrupt', {method: 'POST'});
+    const j = await r.json().catch(() => ({}));
+    if (!j.ok) {
+      statusEl.textContent = j.message || '打断失败';
+    } else {
+      statusEl.textContent = '已打断';
+      foot.textContent = '已停下播报，可以接着说';
+    }
+  } catch (e) {
+    statusEl.textContent = '打断失败';
+  }
+  setTimeout(() => { cutBtn.disabled = false; }, 400);
+});
+
+/* ---------------- 扬声器音量 ---------------- */
+const volEl = document.getElementById('vol');
+const volBtn = document.getElementById('volBtn');
+const volNum = document.getElementById('volNum');
+let lastVol = 100;          // 静音前的音量，点一下能恢复
+let volTimer = null;
+
+function paintVol(v) {
+  v = Math.max(0, Math.min(100, Math.round(v)));
+  volEl.value = v;
+  volNum.textContent = v;
+  volBtn.textContent = v === 0 ? '🔇' : (v < 45 ? '🔉' : '🔊');
+  volBtn.title = v === 0 ? '点一下恢复音量' : '静音';
+}
+
+async function loadVol() {
+  try {
+    const r = await fetch('/api/volume', {cache: 'no-store'});
+    const j = await r.json();
+    if (typeof j.volume === 'number') {
+      if (j.volume > 0) lastVol = j.volume;
+      paintVol(j.volume);
+    }
+  } catch (e) { /* 服务端还没起来就先保持默认 */ }
+}
+
+function pushVol(v) {
+  clearTimeout(volTimer);
+  // 拖动时每 120 ms 才发一次，避免一次拖动打几十个请求
+  volTimer = setTimeout(() => {
+    fetch('/api/volume', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({volume: v}),
+    }).catch(() => {});
+  }, 120);
+}
+
+volEl.addEventListener('input', () => {
+  const v = parseInt(volEl.value, 10) || 0;
+  if (v > 0) lastVol = v;
+  paintVol(v);
+  pushVol(v);
+});
+
+volBtn.addEventListener('click', () => {
+  const cur = parseInt(volEl.value, 10) || 0;
+  const v = cur > 0 ? 0 : (lastVol || 60);
+  if (v > 0) lastVol = v;
+  paintVol(v);
+  pushVol(v);
+});
+
+loadVol();
+
+/* ---------------- 声音：音色 / 语速 / 音调 ---------------- */
+const sndBox = document.getElementById('snd');
+const vcnEl = document.getElementById('vcn');
+const speedEl = document.getElementById('speed');
+const pitchEl = document.getElementById('pitch');
+const speedNum = document.getElementById('speedNum');
+const pitchNum = document.getElementById('pitchNum');
+const sndNote = document.getElementById('sndNote');
+let sndTimer = null;
+let sndPending = {};      // 攒着一次改动，别让"先选音色再拖语速"互相覆盖
+let sndFilled = false;
+
+function fillVoices(voices) {
+  if (sndFilled) return;
+  voices.forEach(v => {
+    const o = document.createElement('option');
+    o.value = v.id;
+    o.textContent = v.name;
+    vcnEl.appendChild(o);
+  });
+  sndFilled = true;
+}
+
+function paintTTS(j) {
+  if (j.voices) fillVoices(j.voices);
+  if (j.voice) vcnEl.value = j.voice;
+  const sp = Math.round(j.speed || 75);
+  const pt = Math.round(j.pitch || 80);
+  speedEl.value = sp; speedNum.textContent = sp;
+  pitchEl.value = pt; pitchNum.textContent = pt;
+  const isSa = (j.engine || 'matcha') === 'speech_agent';
+  sndBox.classList.toggle('off', !isSa);
+  sndNote.textContent = isSa
+    ? '改完下一句话就生效，中英文都用这个音色'
+    : '当前是内置 matcha 音色，音色固定；切到思必驰 xtts 后这里才有用（控制台「配置 → 功能配置」）';
+}
+
+async function loadTTS() {
+  try {
+    const r = await fetch('/api/tts', {cache: 'no-store'});
+    if (r.ok) paintTTS(await r.json());
+  } catch (e) { /* 服务端没起来就先不动 */ }
+}
+
+function pushTTS(patch) {
+  Object.assign(sndPending, patch);
+  clearTimeout(sndTimer);
+  sndTimer = setTimeout(() => {
+    const body = sndPending;
+    sndPending = {};
+    fetch('/api/tts', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(body),
+    }).then(r => r.ok ? r.json() : null).then(j => { if (j) paintTTS(j); })
+      .catch(() => {});
+  }, 150);
+}
+
+vcnEl.addEventListener('change', () => pushTTS({voice: vcnEl.value}));
+speedEl.addEventListener('input', () => {
+  const v = parseInt(speedEl.value, 10) || 75;
+  speedNum.textContent = v;
+  pushTTS({speed: v});
+});
+pitchEl.addEventListener('input', () => {
+  const v = parseInt(pitchEl.value, 10) || 80;
+  pitchNum.textContent = v;
+  pushTTS({pitch: v});
+});
+
+loadTTS();
+// 控制台改了音色引擎/音色后这里跟着更新，不用刷新页面
+setInterval(loadTTS, 5000);
+
+/* ---------------- 断句时间：说完后静默多久算一句话 ---------------- */
+const vadEl = document.getElementById('vad');
+const vadNumEl = document.getElementById('vadNum');
+let vadTimer = null;
+
+function paintVad(ms) {
+  ms = Math.max(100, Math.min(2000, Math.round(ms)));
+  vadEl.value = ms;
+  vadNumEl.textContent = ms + ' ms';
+}
+
+async function loadVad() {
+  try {
+    const r = await fetch('/api/asr_config', {cache: 'no-store'});
+    const j = await r.json();
+    if (typeof j.ms === 'number') {
+      if (j.min) vadEl.min = j.min;
+      if (j.max) vadEl.max = j.max;
+      if (j.step) vadEl.step = j.step;
+      paintVad(j.ms);
+    }
+  } catch (e) { /* 服务端还没起来就先保持默认 */ }
+}
+
+function pushVad(ms) {
+  clearTimeout(vadTimer);
+  // 拖动时每 120 ms 才发一次，避免一次拖动打几十个请求
+  vadTimer = setTimeout(() => {
+    fetch('/api/asr_config', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({ms}),
+    }).then(r => r.ok ? r.json() : null)
+      .then(j => { if (j && typeof j.ms === 'number') paintVad(j.ms); })
+      .catch(() => {});
+  }, 120);
+}
+
+vadEl.addEventListener('input', () => {
+  const v = parseInt(vadEl.value, 10) || 250;
+  vadNumEl.textContent = v + ' ms';
+  pushVad(v);
+});
+
+loadVad();
+
+poll();
+setInterval(poll, 150);   // 轮询快一点：识别结果一到就上墙，别让等待感再叠加
+</script>
+</body>
+</html>

@@ -1,0 +1,16 @@
+[Unit]
+Description=MagicBox Web Console
+Documentation=http://127.0.0.1:8090/
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=exec
+WorkingDirectory=/userdata/magicbox
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/usr/bin/python3 -u /userdata/magicbox/launch/web/app.py
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

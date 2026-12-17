@@ -1,0 +1,280 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Gesture Space Lanes</title>
+  <style>
+    html, body { margin: 0; height: 100%; overflow: hidden; background: #020617; color: #e5e7eb; font-family: Arial, sans-serif; }
+    .wrap { display: grid; place-items: center; height: 100%; gap: 10px; }
+    canvas { display: block; box-sizing: border-box; image-rendering: pixelated; border: 4px solid #334155; background: #020617; }
+    .hud { flex: 0 0 auto; width: 100%; max-width: 980px; box-sizing: border-box;
+           display: flex; justify-content: space-between; gap: 12px;
+           font-size: clamp(10px, 1.5vh, 14px);
+           white-space: nowrap; overflow: hidden; }
+    .ok { color: #86efac; }
+    .bad { color: #fca5a5; }
+    kbd { background: #111827; border: 1px solid #4b5563; border-radius: 4px; padding: 2px 6px; }
+    .howto { flex: 0 0 auto; width: 100%; max-width: 980px; box-sizing: border-box;
+             padding: clamp(4px, 1vh, 12px) clamp(6px, 1.4vh, 14px); border: 1px solid #475569; border-radius: 12px; background: rgba(15, 23, 42, 0.86); color: #dbeafe; line-height: 1.45; font-size: clamp(10px, 1.45vh, 14px); }
+    .howto strong { color: #facc15; }
+
+    /* 自适应：整页铺满可视区，永远不出滚动条 */
+    .stage { flex: 1 1 auto; min-height: 0; width: 100%; display: flex;
+             align-items: center; justify-content: center; }
+    .wrap { height: 100%; box-sizing: border-box; display: flex; flex-direction: column;
+            align-items: center; justify-content: center;
+            padding: clamp(4px, 1.2vh, 12px); gap: clamp(4px, 1.1vh, 10px); }
+    @media (max-height: 520px) { .howto { display: none; } }
+    @media (max-height: 380px) { .hud { display: none; } }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="hud">
+      <div>手势: <span id="gesture">等待...</span> | 航道: <span id="lane">Okay</span> | 分数: <span id="score">0</span></div>
+      <div id="status" class="bad"></div>
+    </div>
+
+    <div class="howto">
+      <strong>怎么玩：</strong>画面下方有 5 个航道和手势示意图，Palm、ThumbUp、Okay、ThumbRight、Victory 分别对应 1-5 航道。做对应手势切换飞机航道，避开陨石；键盘 1-5 可测试。
+    </div>
+    <div class="stage">
+      <canvas id="game" width="420" height="620"></canvas>
+    </div>
+    <div class="hud">
+      <div>五航道：Palm、ThumbUp、Okay、ThumbRight、Victory；做对应手势切换航道避开陨石。</div>
+      <div>键盘测试：<kbd>1</kbd><kbd>2</kbd><kbd>3</kbd><kbd>4</kbd><kbd>5</kbd></div>
+    </div>
+  </div>
+<script>
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+
+/* 画布按可用空间等比铺满（窗口/iframe 缩放都跟着变，且不改画布内部分辨率） */
+(function fitCanvas() {
+  const box = canvas.parentElement;
+  function apply() {
+    const ar = canvas.width / canvas.height;
+    const aw = box.clientWidth, ah = box.clientHeight;
+    if (!aw || !ah) return;
+    let w = aw, h = w / ar;
+    if (h > ah) { h = ah; w = h * ar; }
+    canvas.style.width = Math.max(40, Math.floor(w)) + 'px';
+    canvas.style.height = Math.max(40, Math.floor(h)) + 'px';
+  }
+  addEventListener('resize', apply);
+  if (window.ResizeObserver) new ResizeObserver(apply).observe(box);
+  apply();
+})();
+const gestureEl = document.getElementById('gesture');
+const laneEl = document.getElementById('lane');
+const scoreEl = document.getElementById('score');
+const statusEl = document.getElementById('status');
+
+const W = canvas.width;
+const H = canvas.height;
+const guideTop = H - 78;
+const laneDefs = [
+  { name: 'Palm', gesture: 'Palm', x: 46, icon: 'palm' },
+  { name: 'ThumbUp', gesture: 'ThumbUp', x: 128, icon: 'thumb' },
+  { name: 'Okay', gesture: 'Okay', x: 210, icon: 'ok' },
+  { name: 'ThumbRight', gesture: 'ThumbRight', x: 292, icon: 'right' },
+  { name: 'Victory', gesture: 'Victory', x: 374, icon: 'v' }
+];
+const lanes = laneDefs.map(l => l.x);
+let ship, asteroids, stars, frame, score, crashed;
+
+const GESTURE_LANES = {
+  Palm: 0,
+  ThumbUp: 1,
+  Okay: 2,
+  ThumbRight: 3,
+  Victory: 4
+};
+
+function reset() {
+  ship = { lane: 2, x: lanes[2], y: H - 128, targetX: lanes[2], w: 30, h: 40 };
+  asteroids = [];
+  stars = Array.from({length: 95}, () => ({ x: Math.random() * W, y: Math.random() * H, s: 1 + Math.random() * 2 }));
+  frame = 0;
+  score = 0;
+  crashed = false;
+  laneEl.textContent = laneDefs[ship.lane].name;
+}
+
+function setLane(lane) {
+  if (crashed) reset();
+  ship.lane = Math.max(0, Math.min(lanes.length - 1, lane));
+  ship.targetX = lanes[ship.lane];
+  laneEl.textContent = laneDefs[ship.lane].name;
+}
+
+function addAsteroid() {
+  const lane = Math.floor(Math.random() * lanes.length);
+  const size = 20 + Math.random() * 18;
+  asteroids.push({ lane, x: lanes[lane], y: -42, size, spin: Math.random() * 6.28 });
+}
+
+function collides(a) {
+  return Math.abs(ship.x - a.x) < (ship.w + a.size) / 2 - 4 && Math.abs(ship.y - a.y) < (ship.h + a.size) / 2 - 4;
+}
+
+function update() {
+  frame++;
+  if (!crashed) {
+    ship.x += (ship.targetX - ship.x) * 0.25;
+    if (frame % Math.max(26, 46 - Math.floor(score / 130)) === 0) addAsteroid();
+    for (const a of asteroids) {
+      a.y += 3.0 + Math.min(4.0, score / 250);
+      a.spin += 0.055;
+      if (collides(a)) crashed = true;
+    }
+    asteroids = asteroids.filter(a => a.y < guideTop + 42);
+    score += 1;
+  }
+  for (const s of stars) {
+    s.y += 0.7 + (crashed ? 0 : 0.8);
+    if (s.y > H) { s.y = 0; s.x = Math.random() * W; }
+  }
+  scoreEl.textContent = Math.floor(score / 10);
+}
+
+function rect(x, y, w, h, color) {
+  ctx.fillStyle = color;
+  ctx.fillRect(Math.round(x), Math.round(y), Math.round(w), Math.round(h));
+}
+
+function drawGestureIcon(def, selected) {
+  const x = def.x;
+  const y = H - 48;
+  rect(x - 34, H - 76, 68, 70, selected ? 'rgba(34,197,94,0.25)' : 'rgba(15,23,42,0.78)');
+  ctx.strokeStyle = selected ? '#22c55e' : '#475569';
+  ctx.lineWidth = selected ? 3 : 1;
+  ctx.strokeRect(x - 34, H - 76, 68, 70);
+  ctx.fillStyle = '#f8fafc';
+  ctx.font = '10px monospace';
+  ctx.textAlign = 'center';
+  ctx.fillText(def.name, x, H - 11);
+
+  ctx.fillStyle = '#fde68a';
+  if (def.icon === 'palm') {
+    rect(x - 10, y - 10, 20, 22, '#fde68a');
+    for (let i = -2; i <= 2; i++) rect(x + i * 6 - 2, y - 25, 4, 18, '#fde68a');
+  } else if (def.icon === 'thumb') {
+    rect(x - 10, y - 7, 18, 20, '#fde68a');
+    rect(x + 5, y - 24, 7, 18, '#fde68a');
+    rect(x - 13, y + 6, 24, 7, '#fde68a');
+  } else if (def.icon === 'ok') {
+    ctx.beginPath(); ctx.arc(x - 6, y - 5, 8, 0, Math.PI * 2); ctx.strokeStyle = '#fde68a'; ctx.lineWidth = 5; ctx.stroke();
+    rect(x + 3, y - 21, 5, 24, '#fde68a');
+    rect(x + 10, y - 18, 5, 22, '#fde68a');
+    rect(x + 17, y - 14, 5, 18, '#fde68a');
+  } else if (def.icon === 'right') {
+    rect(x - 18, y - 8, 26, 13, '#fde68a');
+    rect(x + 6, y - 4, 14, 7, '#fde68a');
+    rect(x + 16, y - 8, 7, 15, '#fde68a');
+  } else if (def.icon === 'v') {
+    ctx.strokeStyle = '#fde68a';
+    ctx.lineWidth = 7;
+    ctx.beginPath(); ctx.moveTo(x - 10, y + 10); ctx.lineTo(x - 16, y - 18); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(x + 4, y + 10); ctx.lineTo(x + 12, y - 18); ctx.stroke();
+    rect(x - 10, y + 4, 20, 10, '#fde68a');
+  }
+}
+
+function drawShip() {
+  ctx.save();
+  ctx.translate(ship.x, ship.y);
+  rect(-5, -28, 10, 12, '#38bdf8');
+  rect(-13, -16, 26, 36, crashed ? '#fb923c' : '#facc15');
+  rect(-23, 2, 11, 19, '#0ea5e9');
+  rect(12, 2, 11, 19, '#0ea5e9');
+  rect(-8, -8, 16, 12, '#dbeafe');
+  rect(-9, 20, 6, 12, '#f97316');
+  rect(3, 20, 6, 12, '#f97316');
+  ctx.strokeStyle = '#ffffff';
+  ctx.lineWidth = 3;
+  ctx.strokeRect(-15, -18, 30, 42);
+  ctx.restore();
+}
+
+function drawAsteroid(a) {
+  ctx.save();
+  ctx.translate(a.x, a.y);
+  ctx.rotate(a.spin);
+  rect(-a.size / 2, -a.size / 2, a.size, a.size, '#78716c');
+  rect(-a.size / 4, -a.size / 3, a.size / 4, a.size / 4, '#44403c');
+  rect(a.size / 8, a.size / 10, a.size / 3, a.size / 4, '#57534e');
+  ctx.restore();
+}
+
+function draw() {
+  rect(0, 0, W, H, '#020617');
+  for (const s of stars) rect(s.x, s.y, s.s, s.s, '#e0f2fe');
+  rect(0, guideTop - 4, W, 4, '#334155');
+
+  for (let i = 0; i < laneDefs.length; i++) {
+    const selected = i === ship.lane;
+    ctx.strokeStyle = selected ? '#22c55e' : '#334155';
+    ctx.lineWidth = selected ? 4 : 2;
+    ctx.beginPath();
+    ctx.moveTo(lanes[i], 0);
+    ctx.lineTo(lanes[i], guideTop);
+    ctx.stroke();
+    drawGestureIcon(laneDefs[i], selected);
+  }
+
+  for (const a of asteroids) drawAsteroid(a);
+  drawShip();
+  ctx.fillStyle = '#f8fafc';
+  ctx.font = '15px monospace';
+  ctx.textAlign = 'center';
+  ctx.fillText('我的飞机', ship.x, ship.y + 55);
+
+  if (crashed) {
+    ctx.fillStyle = 'rgba(2, 6, 23, 0.78)';
+    ctx.fillRect(0, 0, W, H);
+    ctx.fillStyle = '#f8fafc';
+    ctx.font = '26px monospace';
+    ctx.fillText('HIT BY ASTEROID!', W / 2, H / 2 - 12);
+    ctx.font = '14px monospace';
+    ctx.fillText('做五个指定手势之一或按 1-5 重开', W / 2, H / 2 + 18);
+  }
+}
+
+function loop() {
+  update();
+  draw();
+  requestAnimationFrame(loop);
+}
+
+function handleGesture(name, confidence) {
+  const lane = GESTURE_LANES[name];
+  gestureEl.textContent = `${name} -> ${lane === undefined ? '无换道' : laneDefs[lane].name + '航道'}`;
+  if (lane !== undefined) setLane(lane);
+}
+
+function connectWs() {
+  const wsUrl = `ws://${location.hostname}:8765`;
+  const ws = new WebSocket(wsUrl);
+  ws.onopen = () => { statusEl.textContent = ''; statusEl.className = 'ok'; };
+  ws.onclose = () => { statusEl.textContent = ''; statusEl.className = 'bad'; setTimeout(connectWs, 1000); };
+  ws.onerror = () => ws.close();
+  ws.onmessage = ev => {
+    const data = JSON.parse(ev.data);
+    if (data.type === 'gesture') handleGesture(data.name, data.confidence);
+  };
+}
+
+document.addEventListener('keydown', e => {
+  const map = { Digit1: 0, Digit2: 1, Digit3: 2, Digit4: 3, Digit5: 4 };
+  if (map[e.code] !== undefined) setLane(map[e.code]);
+});
+
+reset();
+connectWs();
+loop();
+</script>
+</body>
+</html>

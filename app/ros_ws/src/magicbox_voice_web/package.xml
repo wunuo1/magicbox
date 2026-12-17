@@ -1,0 +1,17 @@
+<?xml version="1.0"?>
+<?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
+<package format="3">
+  <name>magicbox_voice_web</name>
+  <version>0.1.0</version>
+  <description>语音对话可视化页面：实时显示 ASR 识别内容与 LLM 回复</description>
+  <maintainer email="magicbox@d-robotics.cc">magicbox</maintainer>
+  <license>Apache-2.0</license>
+
+  <depend>rclpy</depend>
+  <depend>std_msgs</depend>
+  <depend>std_srvs</depend>
+
+  <export>
+    <build_type>ament_python</build_type>
+  </export>
+</package>
