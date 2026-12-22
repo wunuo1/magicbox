@@ -794,6 +794,7 @@
           <section class="fcard">
             <header class="fcard-head">
               <h3>语音引擎</h3>
+              <span class="pill" id="voice-license" role="status" title="仅检测本机授权文件是否存在且非空，不代表授权有效">授权文件检测中…</span>
             </header>
             <div class="vb-label">识别（听）</div>
             <div class="seg">
@@ -826,8 +827,9 @@
           <section class="fcard">
             <header class="fcard-head">
               <h3>对话设定</h3>
-              <span class="hint">开场白、人设和上下文轮数，本地和云端都生效</span>
+              <span class="hint">本地和云端都生效</span>
             </header>
+            <p class="hint">「每轮需要唤醒词」已移至语音对话页的断句时间旁，可随时切换，无需重启。</p>
             <div class="vb-grid">
               <label>开场白
                 <input type="text" id="voice-greeting" maxlength="200"
@@ -1394,6 +1396,30 @@ async function loadVoiceBackend() {
   renderVoiceModels(d.models || []);
 }
 
+const licenseBadge = $('#voice-license');
+let checkingLicense = false;
+async function checkVoiceLicense() {
+  if (checkingLicense || document.hidden || !licenseBadge.getClientRects().length) return;
+  checkingLicense = true;
+  try {
+    const d = await jget('/api/voice/license-files');
+    const labels = {present:'已检测到', partial:'部分存在', missing:'未检测到', unknown:'检测失败'};
+    const ok = d.asr === 'present' && d.tts === 'present';
+    const text = d.asr === d.tts && labels[d.asr]
+      ? `授权文件 · ASR / TTS ${labels[d.asr]}`
+      : `授权文件 · ASR ${labels[d.asr] || '检测失败'} · TTS ${labels[d.tts] || '检测失败'}`;
+    licenseBadge.className = ok ? 'pill on' : 'pill off';
+    if (licenseBadge.textContent !== text) licenseBadge.textContent = text;
+  } catch (e) {
+    licenseBadge.className = 'pill';
+    licenseBadge.textContent = '授权文件检测失败';
+  } finally { checkingLicense = false; }
+}
+new IntersectionObserver(entries => {
+  if (entries.some(entry => entry.isIntersecting)) checkVoiceLicense();
+}).observe(licenseBadge);
+setInterval(checkVoiceLicense, 5000);
+
 async function loadVoiceAsr() {
   let d;
   try {
@@ -1503,7 +1529,7 @@ async function restartVoice() {
     await vsleep(500);
     st = await voiceStatus();
     if (st.status === 'ready') {
-      note.textContent = '语音功能已就绪，直接说唤醒词就行。';
+      note.textContent = '语音功能已就绪，可在对话页切换唤醒方式。';
       toast('语音功能已重启');
       return true;
     }

@@ -104,7 +104,8 @@ class VoiceCloudNode(Node):
         asr_topic = str(self.get_parameter('asr_topic').value)
         reply_topic = str(self.get_parameter('reply_topic').value)
 
-        self.pub = self.create_publisher(String, reply_topic, 10)
+        # 回复是整段一次性按句连发的，队列深一点，别让慢订阅者（页面）丢句
+        self.pub = self.create_publisher(String, reply_topic, 100)
         self.create_subscription(String, asr_topic, self._on_prompt, 10)
 
         self.queue = queue.Queue()

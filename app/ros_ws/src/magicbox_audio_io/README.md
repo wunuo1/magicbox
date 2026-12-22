@@ -1,8 +1,11 @@
 # 功能介绍
 
-audio_io功能包用于音频处理，ASR使用[SenseVoice](https://www.modelscope.cn/models/lovemefan/SenseVoiceGGUF)，[TTS](https://forum.d-robotics.cc/t/topic/33355)以及[KWS](https://forum.d-robotics.cc/t/topic/33616)使用[sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx)，实现以下两条链路：
-- 麦克风获取   --> ASR+KWS --> 发布语音识别内容
-- 接收文字内容 -->   TTS   --> 扬声器输出
+MagicBox 默认从同一个麦克风分流到思必驰 VTN 关键词检测和 VAD/ASR。VTN 单独运行，不等待 ASR 完成。TTS 播报时关闭 ASR 输入，VTN 仅接受“停止播放”。
+
+- 默认开机可直接提问。“结束对话”进入仅听唤醒词的休眠状态；说“你好地瓜 / 地瓜你好 / 地瓜地瓜 / 开始对话”后稍停再提问。命中控制词会清空当前 ASR 片段，不支持无停顿连说的保证。
+- 16 kHz 单声道复制到四路，另外两路补零，按 10 ms 输入 VTN；不提供真实阵列定位或播放参考回采。SDK 内置的“土豆土豆”不会触发业务控制。
+- 编译依赖 D-Robotics/speech_agent_audio 的 `tros_1.3.0` 头文件（CMake `VTN_INCLUDE_DIR`，默认 `/userdata/audio_repo/speech_agent_audio/include`）。运行时将官方 `speech_agent_audio_v1.1.0.tar.gz` 解压到 `/userdata/magicbox/dep/`，或用 `MB_VTN_ROOT` 指向含 `lib/` 和 `res/` 的可写目录。
+- 仅使用思必驰 VTN。初始化失败时记录错误，关键词不可用；免唤醒模式仍可普通对话。观察 `[KWS]` 日志确认实际后端和命令。
 
 
 # 板端编译
@@ -37,10 +40,7 @@ wget https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/matcha-i
 tar xvf matcha-icefall-zh-baker.tar.bz2
 rm matcha-icefall-zh-baker.tar.bz2
 
-# 拉取KWS模型，路径可通过kws_config_path配置
-wget https://github.com/k2-fsa/sherpa-onnx/releases/download/kws-models/sherpa-onnx-kws-zipformer-wenetspeech-3.3M-2024-01-01.tar.bz2
-tar xf sherpa-onnx-kws-zipformer-wenetspeech-3.3M-2024-01-01.tar.bz2
-rm sherpa-onnx-kws-zipformer-wenetspeech-3.3M-2024-01-01.tar.bz2
+# KWS 使用上面说明的 VTN 资源包。
 ```
 
 4、编译
@@ -121,7 +121,7 @@ MB_ASR_SELFTEST_WAV=/tmp/asr_seg/seg_0000.wav MB_ASR_SELFTEST_REPEAT=3 \
 | asr_pub_topic_name   | std::string | ASR结果发布话题    | 否       | 根据实际情况配置 | /prompt_text   |
 | tts_sub_topic_name   | std::string | TTS内容接收话题    | 否       | 根据实际情况配置 | /tts_text   |
 | tts_config_path      | std::string | 配置TTS路径       | 否        | 根据实际情况配置 | /userdata/magicbox/dep/matcha-icefall-zh-baker |
-| kws_config_path      | std::string | 配置KWS路径       | 否        | 根据实际情况配置 | /userdata/magicbox/dep/sherpa-onnx/sherpa-onnx-kws-zipformer-wenetspeech-3.3M-2024-01-01 |
+| kws_config_path      | std::string | 配置KWS路径       | 否        | 根据实际情况配置 | /userdata/magicbox/dep/speech_agent_audio |
 | tts_engine           | std::string | 音色引擎 | 否 | matcha / speech_agent | matcha |
 | tts_sdk_root         | std::string | 思必驰 TTS SDK 资源目录 | 否 | 实际解压路径 | /opt/tros/humble/lib/speech_agent_tts |
 | tts_voice            | std::string | 思必驰音色名 | 否 | 见下节 | x_yezi_cpu5_10 |
@@ -286,35 +286,41 @@ ros2 topic pub --once /tts_config std_msgs/msg/String \
 | engine | 来源 | 说明 |
 | --- | --- | --- |
 | `sensevoice` | 板上 sense-voice（`asr_model_path`） | 默认，随语音功能一起加载 |
-| `speech_agent` | 地瓜官方 `speech_agent_asr`（思必驰） | 更准，**后台加载约 50s、常驻约 1GB** |
+| `speech_agent` | 地瓜官方 `speech_agent_asr`（思必驰，v1.2.0 = SDK 1.0.1，onnx chunk 模型） | 更准，**建会话约 27s（一次）、常驻约 0.8~1GB；会话按句 reset 复用** |
 
 接法上是**不走官方那条 `/vad_data` + `/asr_data` 的话题链**的：官方方案要先跑
 `hobot_audio` 抢麦克风（唤醒词就没了）。这里的做法是 audio_io 自己的 VAD 判到
 "一句话说完"，把这段 16 kHz 单声道 PCM 直接 `sa_asr_write` 进去、`finish` 拿结果，
-和 sense-voice 完全是同一个出口。
+和 sense-voice 完全是同一个出口。v1.2.0 的 SDK 1.0.1 起，会话在初始化时只创建一次，
+每句走 `sa_asr_finish` → `sa_asr_reset` 复用（旧版没有 `sa_asr_reset` 时自动退回每句
+destroy/create，代码里两条路都在）。
 
 几个实测结论（都在板子上量过）：
 
-- `sa_asr_finish` 是**阻塞**的，会一直等到这一句解码完（2.4s 音频约 2~4s），
-  返回时 final 文本已经通过回调送回来了；
-- 引擎初始化要 **约 50~53 秒**、RSS 约 **1.0 GB**，所以放在后台线程加载（它还带
-  `echo 1 > /proc/sys/vm/drop_caches`，和本地 qwen 同时加载时会把板子拖到 IO 挤兑，
-  实测**卡死过一次**），因此加了两个保护：`asr_warmup_delay`（默认等音频起来
-  45 秒、qwen 加载完再开始）和 `asr_min_free_mb`（可用内存不够就干脆不加载）；
-  加载完之前的每一句仍然走 sense-voice（不会出现"说话没反应"），
-  日志里看到 `ASR 引擎就绪: speech_agent` 才算真正切过去；
-- 资源包 1.2 GB（解压后 1.6 GB），装法：
+- `sa_asr_finish` 是**阻塞**的，会一直等到这一句解码完（v1.2.0 实测 3.3s 音频
+  约 0.9s），返回前 final 文本已经通过回调送回来了；
+- v1.2.0 的 `sa_asr_create` 要加载 onnx 模型，**约 27 秒**（v1.1.0 旧引擎整套初始化
+  约 50s）。所以会话在 worker 的 `Init` 里就建好，之后每句只 finish+reset，不再
+  付 create 的代价；RSS 约 **0.8 GB**。`asr_warmup_delay`（背景加载）和
+  `asr_min_free_mb`（可用内存不够就不加载）两个保护还在；加载完之前的每一句
+  仍然走 sense-voice（不会出现"说话没反应"），日志里看到
+  `ASR 引擎就绪: speech_agent` 才算真正切过去；
+- 资源包 v1.2.0 约 627 MB（解压后 695 MB），装法：
 
 ```bash
-# 下载（约 1.2 GB）
-curl -L -o /userdata/speech_agent_asr_v1.1.0.tar.gz \
-  https://archive.d-robotics.cc/TogetheROS/files/speech_solution/speech_agent_asr/speech_agent_asr_v1.1.0.tar.gz
-tar zxf /userdata/speech_agent_asr_v1.1.0.tar.gz -C /opt/tros/humble/lib/
+# 下载（约 627 MB；v1.2.0 = SDK 1.0.1，含 sa_asr_reset）
+curl -L -o /userdata/speech_agent_asr_v1.2.0.tar.gz \
+  https://archive.d-robotics.cc/TogetheROS/files/speech_solution/speech_agent_asr/speech_agent_asr_v1.2.0.tar.gz
+tar zxf /userdata/speech_agent_asr_v1.2.0.tar.gz -C /opt/tros/humble/lib/
+# 覆盖旧目录后把原授权文件拷回来（否则要重新联网授权）
+cp /opt/tros/humble/lib/speech_agent_asr.bak-*/logs/device_license \
+   /opt/tros/humble/lib/speech_agent_asr/logs/
 ```
 
-> 停止语音功能时**不卸载**这个引擎：`sa_asr_destroy` 在音频流停了之后会卡在等
-> 引擎线程（实测 25 秒都退不出来），而进程紧接着就退出了，1.6 GB 内存由内核回收。
-> 日志里会有一行 `思必驰识别引擎不主动卸载`。
+> v1.2.0 换了 sherpa-onnx chunk-160ms 模型（不再是旧版 srec 引擎）。实测进程内
+> create→write→finish→reset 连续多句稳定，退出时 destroy+deinit 也正常
+> （旧版 v1.1.0 每句 destroy/create 在并发 Reset 时会 sRecAudioWrite bad_alloc，
+> 这就是 12-18 那次"话被吞"的根因，升级 + 复用后不再走那条路径）。
 
 > 第一次 init 会联网做授权（`auth.aiui.xfyun.cn`），成功后把 license 写到
 > `<sdk>/logs/device_license`，之后离线也能用。换板子/换目录要重新授权。

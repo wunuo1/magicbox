@@ -52,7 +52,7 @@ DEFAULTS = {
         # 且只剩不足这么多 MB 可用内存时不加载（继续用 sense-voice）
         "asr_warmup_delay": 5,
         "asr_min_free_mb": 1800,
-        "kws_config": "dep/sherpa-onnx/sherpa-onnx-kws-zipformer-wenetspeech-3.3M-2024-01-01",
+        "kws_config": "dep/speech_agent_audio",
         "continuous_wake_mode": False,
         # 扬声器音量 0~100（voicehat 的功放没有 ALSA 音量控件，
         # 播放前按这个比例做软件增益；语音页右上角能实时拖）

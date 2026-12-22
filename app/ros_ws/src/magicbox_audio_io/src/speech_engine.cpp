@@ -167,7 +167,7 @@ void sense_voice_free(struct sense_voice_context * ctx) {
 }
 
 
-int speech_engine::Init(const std::string &cfg_path, const std::string &kws_cfg_path, ASRCallBackFunc cmd_func) {
+int speech_engine::Init(const std::string &cfg_path, ASRCallBackFunc cmd_func) {
   asr_data_cb_ = cmd_func;
   params.model = cfg_path;
   vad_pad.resize(64, 0.0f);
@@ -229,7 +229,6 @@ int speech_engine::Init(const std::string &cfg_path, const std::string &kws_cfg_
 
   fprintf(stdout, "hrsc init success ! \n");
 
-  sherpa_kws_.Init(kws_cfg_path, false);
 
   return 0;
 }
@@ -309,10 +308,6 @@ void speech_engine::reset_stream_state() {
 }
 
 void speech_engine::process(void) {
-  std::vector<std::string> key_words_list;
-  if (!sherpa_kws_.ExtractChineseFromFile(key_words_list)) {
-    return;
-  }
   while (!stop_flag) {
     std::shared_ptr<std::vector<double>> data;
     {
@@ -326,7 +321,7 @@ void speech_engine::process(void) {
     // 别的线程请求过 flush：在这一帧处理之前把上一句的残留清掉
     if (flush_requested_.exchange(false)) reset_stream_state();
     try {
-      handle_audio_chunk(data, key_words_list);
+      handle_audio_chunk(data);
     } catch (const std::exception &e) {
       fprintf(stderr, "speech_engine: chunk error: %s\n", e.what());
     } catch (...) {
@@ -337,8 +332,7 @@ void speech_engine::process(void) {
 }
 
 // VAD + 断句：在工作线程里执行，与采集线程彻底解耦
-void speech_engine::handle_audio_chunk(std::shared_ptr<std::vector<double>> &data,
-                                       const std::vector<std::string> &key_words_list) {
+void speech_engine::handle_audio_chunk(std::shared_ptr<std::vector<double>> &data) {
   // 落后实时太久 -> 丢弃旧音频，追到"现在"。
   // 处理线程同时干着断句和识别收尾（End() 一句要等 2.5~12s），忙的时候音频
   // 只进不出，队列越积越深。语音是流式的：几秒前的音频对"用户此刻说的话"
@@ -356,11 +350,14 @@ void speech_engine::handle_audio_chunk(std::shared_ptr<std::vector<double>> &dat
       size_t dropped = 0;
       {
         std::lock_guard<std::mutex> lk(mutex);
-        while (!vad_in_queue.empty()) {
+        // 保留最近约 800ms（含起音），不要处理最旧一帧却清空新话音。
+        while (vad_in_queue.size() > 18) {
+          data = vad_in_queue.front();
           vad_in_queue.pop();
           ++dropped;
         }
       }
+      if (dropped) pre_roll.clear();
       vad_drop_count += dropped;
       health_.catchup_count++;
       const long frame_ms = data->empty() ? 0 : static_cast<long>(data->size() * 1000 / sample_rate);
@@ -466,9 +463,9 @@ void speech_engine::handle_audio_chunk(std::shared_ptr<std::vector<double>> &dat
       if (interval >= end_silence_ms_.load()) {
         if ((interval2 > params.min_speech_duration_ms) && (vad_data_ptr)) {
           if (stream_open) {
-            stream_finish(vad_data_ptr, key_words_list);
+            stream_finish(vad_data_ptr);
           } else {
-            run_asr(vad_data_ptr, key_words_list);
+            run_asr(vad_data_ptr);
           }
         } else {
           if (stream_open && speech_agent_asr_ != nullptr) {
@@ -489,6 +486,7 @@ void speech_engine::handle_audio_chunk(std::shared_ptr<std::vector<double>> &dat
       if (vad_data_ptr == nullptr) {
         vad_data_ptr = std::make_shared<std::vector<double>>();
       }
+      const size_t pending_start = vad_data_ptr->size();
       if (!vad_mute.empty()) {
         vad_data_ptr->insert(vad_data_ptr->end(), vad_mute.begin(), vad_mute.end());
         vad_mute.clear();
@@ -513,16 +511,18 @@ void speech_engine::handle_audio_chunk(std::shared_ptr<std::vector<double>> &dat
             health_.last_session_ms = SteadyMsNow();
           }
         } else {
-          speech_agent_asr_->Feed(data->data(), data->size());
+          // 停顿后继续说话：中间低概率帧也要喂，不能只给最后一包。
+          speech_agent_asr_->Feed(vad_data_ptr->data() + pending_start,
+                                  vad_data_ptr->size() - pending_start);
         }
       }
       vad_pre = std::chrono::system_clock::now();
       auto interval2 = std::chrono::duration_cast<std::chrono::milliseconds>(vad_pre - vad_send).count();
       if (interval2 >= params.max_speech_duration_ms) {
         if (stream_open) {
-          stream_finish(vad_data_ptr, key_words_list);
+          stream_finish(vad_data_ptr);
         } else {
-          run_asr(vad_data_ptr, key_words_list);
+          run_asr(vad_data_ptr);
         }
         stream_open = false;
         vad_data_ptr = nullptr;
@@ -591,8 +591,7 @@ void speech_engine::handle_audio_chunk(std::shared_ptr<std::vector<double>> &dat
 }
 
 
-void speech_engine::run_asr(std::shared_ptr<std::vector<double>> data,
-                            const std::vector<std::string> &key_words_list) {
+void speech_engine::run_asr(std::shared_ptr<std::vector<double>> data, bool builtin_only) {
   if (!data || data->empty()) return;
   health_.last_session_ms = SteadyMsNow();
   const long audio_ms = static_cast<long>(data->size() * 1000 / sample_rate);
@@ -614,9 +613,11 @@ void speech_engine::run_asr(std::shared_ptr<std::vector<double>> data,
     if (tail > keep) data->resize(data->size() - (tail - keep));
   }
   std::string text;
+  bool use_builtin = false;
 
-  if (speech_agent_asr_ != nullptr && speech_agent_asr_->ready()) {
+  if (!builtin_only && speech_agent_asr_ != nullptr && speech_agent_asr_->ready()) {
     // 思必驰引擎：一次喂一整句，finish 阻塞到解码完
+    const int crash_base = speech_agent_asr_->crash_count();
     const auto start_time = std::chrono::system_clock::now();
     text = speech_agent_asr_->Recognize(*data);
     const auto cost = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -626,15 +627,33 @@ void speech_engine::run_asr(std::shared_ptr<std::vector<double>> data,
             static_cast<long>(cost), audio_ms);
     fflush(stdout);
     if (text.empty()) {
-      fprintf(stderr, "思必驰 ASR 没识别出文字，这一句跳过\n");
-      if (vad_discard_cb_) vad_discard_cb_();   // 思考灯收回
-      return;
+      // 和流式同一条路径：asr_worker 崩溃时 ReaderLoop 先置 ready_=false
+      // 并唤醒 End()，crash_count_ 要等 ReaperLoop 回收子进程才加一，
+      // 中间有窗口。两种信号都看，别把"崩了"当成"没识别出来"把句子丢掉。
+      if (speech_agent_asr_->crash_count() > crash_base || !speech_agent_asr_->ready()) {
+        fprintf(stderr,
+                "[asr/speech_agent] 识别进程被打断（audio=%ldms），"
+                "改用内置引擎补识别这一句\n", audio_ms);
+        use_builtin = true;
+      } else {
+        if (speech_agent_asr_->abandoned() || flush_requested_.load() || audio_ms < 500) {
+          if (vad_discard_cb_) vad_discard_cb_();
+          return;
+        }
+        fprintf(stderr, "[asr] 整句空结果，改用内置引擎补识别 %ldms\n", audio_ms);
+        use_builtin = true;
+      }
     }
   } else {
+    use_builtin = true;
+  }
+
+  if (use_builtin) {
     const auto start_time = std::chrono::system_clock::now();
     if (sense_voice_full_parallel(ctx, wparams, *data, static_cast<int>(data->size()),
                                   params.n_processors) != 0) {
       fprintf(stderr, "failed to process audio\n");
+      if (vad_discard_cb_) vad_discard_cb_();
       return;
     }
     const auto end_time = std::chrono::system_clock::now();
@@ -652,44 +671,23 @@ void speech_engine::run_asr(std::shared_ptr<std::vector<double>> data,
     }
   }
 
-  emit_result(text, data, key_words_list);
+  if (text.empty() || flush_requested_.load()) {
+    fprintf(stderr, "[asr] 无有效结果或已重置 audio=%ldms\n", audio_ms);
+    if (vad_discard_cb_) vad_discard_cb_();
+    return;
+  }
+  emit_result(text);
 }
 
-// 关键词匹配 + 结果回调（流式和整句识别共用）
-void speech_engine::emit_result(const std::string &text,
-                                std::shared_ptr<std::vector<double>> &data,
-                                const std::vector<std::string> &key_words_list) {
-  // 关键词：先文本匹配，命中就不再跑音频级 KWS（省一次整段解码）
-  std::string key_word;
-  for (const auto &kw : key_words_list) {
-    if (!kw.empty() && text.find(kw) != std::string::npos) {
-      key_word = kw;
-      break;
-    }
-  }
-  if (key_word.empty() && data && !data->empty()) {
-    std::vector<float> dst(data->size());
-    const double *src = data->data();
-    for (size_t i = 0; i < data->size(); ++i) {
-      dst[i] = static_cast<float>(src[i] / 32768.f);
-    }
-    auto t0 = std::chrono::steady_clock::now();
-    key_word = sherpa_kws_.GetKeyWord(dst);
-    long kws_ms = static_cast<long>(std::chrono::duration_cast<std::chrono::milliseconds>(
-        std::chrono::steady_clock::now() - t0).count());
-    if (getenv("MB_ASR_DEBUG") != nullptr) {
-      fprintf(stdout, "[asr] kws %ld ms\n", kws_ms);
-      fflush(stdout);
-    }
-  }
-  asr_data_cb_(text, key_word);
+// 唤醒和命令词由独立 VTN 线程处理，ASR 只上报文本。
+void speech_engine::emit_result(const std::string &text) {
+  if (!flush_requested_.load()) asr_data_cb_(text);
 }
 
 // 流式收尾：说完 → 等引擎吐字（解码大部分已经在说话过程中做完了）
-void speech_engine::stream_finish(std::shared_ptr<std::vector<double>> &data,
-                                  const std::vector<std::string> &key_words_list) {
+void speech_engine::stream_finish(std::shared_ptr<std::vector<double>> &data) {
   if (speech_agent_asr_ == nullptr || !speech_agent_asr_->ready()) {
-    run_asr(data, key_words_list);
+    run_asr(data);
     return;
   }
   const long audio_ms = data ? static_cast<long>(data->size() * 1000 / sample_rate) : 0;
@@ -724,32 +722,22 @@ void speech_engine::stream_finish(std::shared_ptr<std::vector<double>> &data,
   std::string text = speech_agent_asr_->End(finish_wait_ms);
   last_asr_cost_ms_ = static_cast<long>(std::chrono::duration_cast<std::chrono::milliseconds>(
       std::chrono::steady_clock::now() - t0).count());
-  fprintf(stdout, "[asr/stream] 说完→出字 %ld ms (audio %ld ms)\n",
-          last_asr_cost_ms_, audio_ms);
+  fprintf(stdout, "[asr/stream] 收尾 %ld ms (audio %ld ms, bytes=%zu)\n",
+          last_asr_cost_ms_, audio_ms, text.size());
   fflush(stdout);
   if (text.empty()) {
-    // 空文本就丢。以前这里退回 Recognize() 整句重开会话，但流式那句的
-    // sa_asr_finish 往往还在 SDK worker 里（End 超时 ≠ finish 结束）。
-    // 15:13:02 先打了「退回整句识别」，15:13:32 下一句 finish 就 bad_alloc。
-    // 引擎在收尾时被 bad_alloc 打断（sRecAudioWrite+0x13f4）：这句话的音频
-    // 其实完整，只是解码进程没了。别丢——用内置 sense-voice 把这一句补识别
-    // 出来（进程隔离保证了主进程安全，这里只是把丢句的代价补回来）。
-    if (speech_agent_asr_ && speech_agent_asr_->crash_count() > seg_crash_base_) {
-      fprintf(stderr,
-              "[asr/stream] 识别进程被 bad_alloc 打断（audio=%ldms），"
-              "改用内置引擎补识别这一句\n", audio_ms);
-      run_asr(data, key_words_list);   // 引擎未就绪时自动走 sense-voice
+    // 不在仍可能收尾的 worker 里重开会话。只用本句保留的 PCM 补识别一次。
+    const bool crashed = speech_agent_asr_->crash_count() > seg_crash_base_ ||
+                         !speech_agent_asr_->ready();
+    if (flush_requested_.load() || (!crashed && speech_agent_asr_->abandoned()) || audio_ms < 500) {
+      fprintf(stderr, "[asr/stream] 已重置或过短，取消补识别 audio=%ldms\n", audio_ms);
+      if (vad_discard_cb_) vad_discard_cb_();
       return;
     }
-    if (speech_agent_asr_->abandoned()) {
-      fprintf(stderr, "[asr/stream] 这句被 Reset 打断（audio=%ldms），直接丢弃\n", audio_ms);
-    } else {
-      fprintf(stderr,
-              "[asr/stream] 引擎没给文本（audio=%ldms wait=%dms），不重开会话\n",
-              audio_ms, finish_wait_ms);
-    }
-    if (vad_discard_cb_) vad_discard_cb_();   // 没字可发：思考灯收回
+    fprintf(stderr, "[asr/stream] %s，内置引擎补识别 audio=%ldms\n",
+            crashed ? "worker 不可用" : "流式空结果", audio_ms);
+    run_asr(data, true);
     return;
   }
-  emit_result(text, data, key_words_list);
+  emit_result(text);
 }

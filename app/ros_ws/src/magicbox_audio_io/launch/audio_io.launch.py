@@ -41,7 +41,7 @@ def generate_launch_description():
             description='ASR model path'),
         DeclareLaunchArgument(
             'kws_config_path',
-            default_value='/userdata/magicbox/dep/sherpa-onnx/sherpa-onnx-kws-zipformer-wenetspeech-3.3M-2024-01-01',
+            default_value='/userdata/magicbox/dep/speech_agent_audio',
             description='KWS config path'),
         DeclareLaunchArgument(
             "continuous_wake_mode", 

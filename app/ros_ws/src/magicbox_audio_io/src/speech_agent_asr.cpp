@@ -240,7 +240,10 @@ void SpeechAgentASR::ReaderLoop() {
       while (cur < seq && !end_ack_.compare_exchange_weak(cur, seq)) {}
       {
         std::lock_guard<std::mutex> lk(end_mutex_);
-        end_done_ = true;
+        // 上一句的迟到 ACK 仅更新回收进度，不能提前结束当前句。
+        if (seq == end_req_.load() && !end_done_) {
+          end_done_ = true;
+        }
       }
       end_cv_.notify_all();
     } else if (type == AsrMsg::Log) {
@@ -312,6 +315,10 @@ void SpeechAgentASR::ReaperLoop() {
 bool SpeechAgentASR::Begin() {
   if (!ready_.load()) return false;
   abandoned_.store(false);
+  {
+    std::lock_guard<std::mutex> tl(text_mutex_);
+    text_.clear();  // 不沿用上一句的 partial
+  }
   return Send(AsrMsg::Begin, 0, nullptr, 0);
 }
 

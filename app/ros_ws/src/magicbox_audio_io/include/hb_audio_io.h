@@ -36,6 +36,7 @@
 
 #include "sherpa_tts.h"
 #include "speech_agent_asr.h"
+#include "vtn_kws.h"
 #include "speech_agent_tts.h"
 #include "utils/alsa_device.h"
 #include "utils/alsa-play.h"
@@ -74,6 +75,13 @@ class HBAudioIo : public rclcpp::Node {
   // 灌进识别链路（等价于对着麦克风说话），用来在没有麦克风的场合验证
   // VAD 断句 + 流式识别 + 回调这一整条路。
   void SelftestFeedWav();
+  void OnKeyword(const std::string &word);
+  void FeedKeyword(const double *samples, size_t count);
+  VtnKws vtn_;
+  std::atomic<bool> vtn_active_{false};
+  std::atomic<bool> wake_once_{false};
+  std::thread selftest_thread_;
+  std::atomic<bool> selftest_stop_{false};
  private:
   int MicphoneGetThread();
   int SpeakerThread();
@@ -93,7 +101,7 @@ class HBAudioIo : public rclcpp::Node {
   // 识别链路的运行参数（目前只有断句时间）：控制台「效果展示」页调完发到这里
   void OnAsrConfig(const std_msgs::msg::String::SharedPtr msg);
   void CheckLLMNodeExistence();
-  void PubASRDataFunc(std::string cmd_word, std::string key_word);
+  void PubASRDataFunc(std::string cmd_word);
   // 进入"思考"：静音 + 清掉采集链路上残留的音频/分段结果
   void MuteForThink();
   // 灯的统一入口：true=思考灯（VAD 一开口就点），false=常亮待机。
@@ -117,7 +125,7 @@ class HBAudioIo : public rclcpp::Node {
   int micphone_rate_ = 16000;
   int micphone_chn_ = 2;
   int micphone_buffer_time_ = 0;
-  int micphone_nperiods_ = 4;
+  int micphone_nperiods_ = 12;  // X5: 约 128ms 容量，仍逐周期读取
   int micphone_period_size_ = 512;
   int voip_mode_ = 0;
   int mic_type_ = 0;
@@ -127,7 +135,7 @@ class HBAudioIo : public rclcpp::Node {
   // audio_sdk_path_ will be updated at runtime with env "TROS_DISTRO"
   std::string pkg_name_ = "audio_io";
   std::string asr_model_path_ = "/userdata/magicbox/config/sense-voice-small-fp16.gguf";
-  std::string kws_config_path_ = "/userdata/magicbox/dep/sherpa-onnx/sherpa-onnx-kws-zipformer-wenetspeech-3.3M-2024-01-01";
+  std::string kws_config_path_ = "/userdata/magicbox/dep/speech_agent_audio";
   std::string audio_pub_topic_name_ = "/audio_smart";
   std::string asr_pub_topic_name_ = "/prompt_text";
   std::string tts_sub_topic_name_ = "/tts_text";
@@ -136,7 +144,10 @@ class HBAudioIo : public rclcpp::Node {
   std::string tts_config_path_ = "/userdata/magicbox/dep/matcha-icefall-zh-baker";
   std::ofstream audio_infile_;
   std::ofstream audio_sdk_;
-  bool continuous_wake_mode_ = false; 
+  std::atomic<bool> continuous_wake_mode_{false};
+  std::mutex wake_mode_mutex_;
+  rclcpp::Service<std_srvs::srv::SetBool>::SharedPtr wake_mode_srv_;
+  rclcpp::Publisher<std_msgs::msg::Bool>::SharedPtr wake_mode_pub_;
   bool save_audio_ = false;
   void* tts_ = nullptr;
   char* pcm_data_ = nullptr;
@@ -154,7 +165,7 @@ class HBAudioIo : public rclcpp::Node {
 
   bool llm_node_init_ = false;
   bool wait_for_llm_ = true;
-  bool micphone_stop_ = true;
+  std::atomic<bool> micphone_stop_{true};
   std::atomic<bool> publish_{true};
   // 语音功能总开关（网页/控制器通过 /voice_enable 服务控制）：
   // 关掉时既不发布 ASR 结果、也不播 TTS，采集照旧读空丢弃（避免 XRUN）。
@@ -211,6 +222,7 @@ class HBAudioIo : public rclcpp::Node {
   static constexpr size_t kMaxTtsCache = 32;
   rclcpp::Publisher<audio_msg::msg::SmartAudioData>::SharedPtr msg_publisher_;
   rclcpp::Publisher<std_msgs::msg::String>::SharedPtr asr_msg_publisher_;
+  rclcpp::Publisher<std_msgs::msg::String>::SharedPtr kws_hit_pub_;
   // 识别引擎真的能用了的信号（思必驰要后台加载 ~100s）。
   // voice_web 收到之后才说就绪提示音，否则会出现刚听到问候就说话、只录到后半句。
   rclcpp::Publisher<std_msgs::msg::Bool>::SharedPtr asr_ready_publisher_;
@@ -267,7 +279,9 @@ class HBAudioIo : public rclcpp::Node {
   // 断句时间（毫秒，说完静音多久算一句）：配置页「效果展示」里可实时调，
   // 这里只是启动时的初值
   int end_silence_ms_ = 250;
-  std::shared_ptr<sherpa_onnx::AlsaPlay> alsa_ = nullptr;
+  // 仅播放线程使用，同一轮同采样率的分句共享句柄。
+  std::unique_ptr<sherpa_onnx::AlsaPlay> alsa_;
+  int playback_rate_ = 0;
   bool start_run_ = false;
   rclcpp::TimerBase::SharedPtr timer_;
 };

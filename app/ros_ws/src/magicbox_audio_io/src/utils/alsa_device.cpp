@@ -417,7 +417,7 @@ int alsa_device_init(alsa_device_t *adev) {
          adev->handle);
 
   /* pcm hwparams */
-  if (snd_pcm_hw_params_malloc(&hwparams) < 0) goto err1;
+  if ((r = snd_pcm_hw_params_malloc(&hwparams)) < 0) goto close_pcm;
 
   r = set_hwparams(adev, hwparams, SND_PCM_ACCESS_RW_INTERLEAVED);
   if (r < 0) {
@@ -426,10 +426,11 @@ int alsa_device_init(alsa_device_t *adev) {
   }
 
   /* pcm swparams */
-  if (snd_pcm_sw_params_malloc(&swparams) < 0) goto err2;
+  if ((r = snd_pcm_sw_params_malloc(&swparams)) < 0) goto err2;
 
   r = set_swparams(adev, swparams);
   if (r < 0) {
+    snd_pcm_sw_params_free(swparams);
     fprintf(stderr, "Setting of swparams failed: %s\n", snd_strerror(r));
     goto err2;
   }
@@ -444,7 +445,9 @@ int alsa_device_init(alsa_device_t *adev) {
 
 err2:
   snd_pcm_hw_params_free(hwparams);
+close_pcm:
   snd_pcm_close(adev->handle);
+  adev->handle = nullptr;
 
 err1:
   return r;
@@ -524,6 +527,7 @@ void alsa_device_deinit(alsa_device_t *adev) {
 
   snd_pcm_drain(adev->handle);
   snd_pcm_close(adev->handle);
+  adev->handle = nullptr;
 
   trace_out();
 }

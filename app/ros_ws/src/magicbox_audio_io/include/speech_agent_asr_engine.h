@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -46,14 +47,16 @@ class SpeechAgentAsrEngine {
 
  private:
   struct CallbackCtx {
+    CallbackCtx(SpeechAgentAsrEngine *s, long g) : self(s), gen(g) {}
     SpeechAgentAsrEngine *self;
-    long gen;
+    std::atomic<long> gen;
   };
 
   using SaCreateFn = int (*)(void **, void (*)(const char *, int, void *), void *);
   using SaWriteFn = int (*)(void *, const void *, size_t);
   using SaFinishFn = int (*)(void *);
   using SaDestroyFn = void (*)(void *);
+  using SaResetFn = int (*)(void *);   // 新版 SDK(>=1.0.1) 才有：清空状态复用会话
   using BootInitFn = void *(*)(const char *);
   using BootDeinitFn = void (*)(void *);
 
@@ -76,12 +79,17 @@ class SpeechAgentAsrEngine {
   SaWriteFn write_ = nullptr;
   SaFinishFn finish_ = nullptr;
   SaDestroyFn destroy_ = nullptr;
+  SaResetFn reset_ = nullptr;
 
   std::string sdk_root_;
   std::string last_error_;
   std::atomic<long> gen_{0};
   std::atomic<bool> final_seen_{false};
-  std::deque<CallbackCtx> cb_ctxs_;
+  // 会话句柄 + 它的回调上下文。Init 时创建一次；有 reset_ 时整段进程复用，
+  // 没有 reset_（旧版 SDK）时按老办法每句 destroy/create。
+  void *handle_ = nullptr;
+  CallbackCtx *handle_ctx_ = nullptr;
+  std::vector<std::unique_ptr<CallbackCtx>> cb_ctxs_;
 
   std::atomic<bool> ready_{false};
   std::atomic<bool> abandoned_{false};

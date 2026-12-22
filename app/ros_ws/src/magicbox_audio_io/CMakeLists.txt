@@ -148,17 +148,19 @@ link_directories(
   ${SYS_ROOT}/usr/lib/hobot/hobotlog
 )
 
+set(VTN_INCLUDE_DIR "/userdata/audio_repo/speech_agent_audio/include" CACHE PATH "speech_agent_audio SDK headers")
+set_source_files_properties(src/vtn_kws.cpp PROPERTIES INCLUDE_DIRECTORIES "${VTN_INCLUDE_DIR};${VTN_INCLUDE_DIR}/vtn")
 add_executable(${PROJECT_NAME}
   src/utils/alsa_device.cpp
   src/utils/alsa-play-new.cc
   src/utils/resample.cc
   src/hb_audio_io.cpp
   src/speech_engine.cpp
+  src/vtn_kws.cpp
   src/audio_example.cpp
   src/sherpa_tts.cpp
   src/speech_agent_tts.cpp
   src/speech_agent_asr.cpp
-  src/sherpa_kws.cpp
 )
 
 # 思必驰 ASR 独立进程：SDK 内部线程的 bad_alloc 只带走这个进程，

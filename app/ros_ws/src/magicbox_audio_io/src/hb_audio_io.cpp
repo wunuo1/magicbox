@@ -110,8 +110,7 @@ HBAudioIo::HBAudioIo(const std::string &node_name,
                                        asr_model_path_);
   this->declare_parameter<std::string>("kws_config_path",
                                        kws_config_path_);
-  this->declare_parameter<bool>("continuous_wake_mode",
-                                       continuous_wake_mode_);
+  continuous_wake_mode_ = declare_parameter<bool>("continuous_wake_mode", false);
   this->declare_parameter<bool>("wait_for_llm",
                                        wait_for_llm_);
   // 扬声器音量 0~100（默认 100 = 和以前一样满音量）
@@ -146,8 +145,6 @@ HBAudioIo::HBAudioIo(const std::string &node_name,
                                    asr_model_path_);
   this->get_parameter<std::string>("kws_config_path",
                                    kws_config_path_);
-  this->get_parameter<bool>("continuous_wake_mode",
-                                   continuous_wake_mode_);
   this->get_parameter<bool>("wait_for_llm",
                                        wait_for_llm_);
   int speaker_volume_param = speaker_volume_;
@@ -353,11 +350,21 @@ int HBAudioIo::Init() {
 
   RCLCPP_WARN_STREAM(rclcpp::get_logger("audio_io"),
     "asr_model_path_ is [" << asr_model_path_ << "]");
-   speech_engine::Instance()->Init(asr_model_path_, kws_config_path_, std::bind(&HBAudioIo::PubASRDataFunc, this, std::placeholders::_1, std::placeholders::_2));
+  const char *root = std::getenv("MB_VTN_ROOT");
+  kws_hit_pub_ = create_publisher<std_msgs::msg::String>("/voice/kws_hit", 10);
+  vtn_active_ = vtn_.Start(root && *root ? root : kws_config_path_,
+                           [this](const std::string &word) { OnKeyword(word); });
+  if (vtn_active_) {
+    RCLCPP_WARN(get_logger(), "[KWS] VTN 流式关键词已启用");
+  } else {
+    RCLCPP_ERROR(get_logger(), "[KWS] VTN 初始化失败，唤醒与命令词不可用，无备用引擎");
+  }
+  speech_engine::Instance()->Init(asr_model_path_, std::bind(&HBAudioIo::PubASRDataFunc, this, std::placeholders::_1));
    speech_engine::Instance()->set_end_silence_ms(end_silence_ms_);
   // VAD 一触发就点思考灯：等 ASR 出字才亮的话，说完到有反馈之间要黑 2~3 秒。
   // 这段音频最后没用上（太短/没字/被过滤）再由 discard 回调收回常亮蓝。
   speech_engine::Instance()->SetVadTriggerCallback([this]() {
+    if (!publish_ || (continuous_wake_mode_ && !wake_once_)) return;
     SetThinkLamp(true);    // 开口这一刻就亮，不等 ASR 出字
   });
   speech_engine::Instance()->SetVadDiscardCallback([this]() {
@@ -376,7 +383,7 @@ int HBAudioIo::Init() {
       [this](const std_msgs::msg::Int32::SharedPtr msg) {
         SetSpeakerVolume(msg->data);
       });
-  tts_msg_subscriber_ = this->create_subscription<std_msgs::msg::String>(tts_sub_topic_name_, 10, std::bind(&HBAudioIo::TTSMsgCallback, this, std::placeholders::_1));
+  tts_msg_subscriber_ = this->create_subscription<std_msgs::msg::String>(tts_sub_topic_name_, 100, std::bind(&HBAudioIo::TTSMsgCallback, this, std::placeholders::_1));
   // 语音对话页的声音条：音色/语速/音调在线改，下一句就生效
   tts_config_subscriber_ = this->create_subscription<std_msgs::msg::String>(
       "tts_config", 10, std::bind(&HBAudioIo::OnTtsConfig, this, std::placeholders::_1));
@@ -404,6 +411,44 @@ int HBAudioIo::Init() {
         res->message = req->data ? "voice on" : "voice off";
       });
 
+  // 页面以音频节点确认的模式为准，避免配置落盘却未生效。
+  wake_mode_pub_ = create_publisher<std_msgs::msg::Bool>(
+      "/voice/wake_required", rclcpp::QoS(1).transient_local().reliable());
+  auto publish_mode = [this]() {
+    std_msgs::msg::Bool state;
+    state.data = continuous_wake_mode_.load();
+    wake_mode_pub_->publish(state);
+  };
+  wake_mode_srv_ = create_service<std_srvs::srv::SetBool>(
+      "/voice/set_wake_required",
+      [this, publish_mode](const std::shared_ptr<std_srvs::srv::SetBool::Request> req,
+                          std::shared_ptr<std_srvs::srv::SetBool::Response> res) {
+        std::lock_guard<std::mutex> guard(wake_mode_mutex_);
+        if (req->data && !vtn_active_) {
+          res->success = false;
+          res->message = "唤醒引擎不可用，请先检查思必驰 VTN";
+          return;
+        }
+        if (continuous_wake_mode_.load() != req->data) {
+          // 清掉旧模式的半句和唤醒许可。正在播放或等回复时不碰播放队列。
+          wake_once_ = false;
+          continuous_wake_mode_.store(req->data);
+          const bool was_asleep = !publish_.exchange(true);
+          if (!micphone_stop_ && !voice_disabled_ && !playing_) {
+            speech_engine::Instance()->flush();
+            speech_agent_asr_.Reset();
+            SetThinkLamp(false);
+#ifdef USE_LIGHT_CONTROL
+            if (was_asleep) lamp.set_all_same_color(0, 0, 255);
+#endif
+          }
+          RCLCPP_WARN(get_logger(), "[KWS] 实时切换：%s", req->data ? "每轮唤醒" : "直接对话");
+        }
+        publish_mode();
+        res->success = true;
+      });
+  publish_mode();
+
   interrupt_srv_ = this->create_service<std_srvs::srv::Trigger>(
       "tts_interrupt",
       [this](const std::shared_ptr<std_srvs::srv::Trigger::Request>,
@@ -423,7 +468,8 @@ void HBAudioIo::SelftestFeedWav() {
   const char *path = getenv("MB_ASR_SELFTEST_WAV");
   if (path == nullptr || path[0] == '\0') return;
   std::string wav_path = path;
-  std::thread([wav_path]() {
+  if (selftest_thread_.joinable()) return;
+  selftest_thread_ = std::thread([this,wav_path]() {
     // 等 1s：让麦克风/大模型那条线先跑起来，日志顺序也好读
     std::this_thread::sleep_for(std::chrono::seconds(1));
     FILE *f = fopen(wav_path.c_str(), "rb");
@@ -466,12 +512,18 @@ void HBAudioIo::SelftestFeedWav() {
     if (round > 0) std::this_thread::sleep_for(std::chrono::milliseconds(1500));
     auto t0 = std::chrono::steady_clock::now();
     for (size_t off = 0; off < pcm.size(); off += frame) {
+      if (selftest_stop_) return;
       const size_t n = std::min(frame, pcm.size() - off);
       // 和麦克风那条线保持同样的幅度（麦克风那边乘 2.5）
       auto vec = std::make_shared<std::vector<double>>();
       vec->reserve(n);
       for (size_t i = 0; i < n; ++i) vec->push_back(pcm[off + i] * 2.5);
-      speech_engine::Instance()->send_data(vec);
+      if (vtn_active_) {
+        std::vector<double> raw(pcm.begin()+off, pcm.begin()+off+n);
+        FeedKeyword(raw.data(), raw.size());
+      }
+      if (publish_ && !micphone_stop_ && !voice_disabled_ && (!continuous_wake_mode_ || wake_once_))
+        speech_engine::Instance()->send_data(vec);
       // 按真实时间推进：frame 个样本在 16kHz 下就是 frame/16 毫秒；
       // MB_ASR_SELFTEST_SLEEP_MS 可覆盖（压测里用来制造 backlog：sleep 小于真实时长
       // 就是超实时灌入，能稳定复现「SDK 积压 → finish 踩堆 → bad_alloc」）
@@ -485,11 +537,14 @@ void HBAudioIo::SelftestFeedWav() {
     RCLCPP_WARN(rclcpp::get_logger("audio_io"), "自测：第 %d/%d 遍灌完 %zu 采样，用时 %ld ms",
                 round + 1, repeat, pcm.size(), (long)ms);
     }
-  }).detach();
+  });
 }
 
 int HBAudioIo::DeInit() {
   RCLCPP_INFO(rclcpp::get_logger("audio_io"), "deinit");
+  selftest_stop_ = true;
+  asr_init_cancel_ = true;
+  vtn_.Stop();
   if (!is_init_) return 0;
   if (!micphone_device_) return -1;
   if (micphone_device_) {
@@ -504,6 +559,7 @@ int HBAudioIo::DeInit() {
   asr_init_cancel_ = true;
   speech_agent_asr_.Shutdown();
   if (asr_thread_.joinable()) asr_thread_.join();
+  if (selftest_thread_.joinable()) selftest_thread_.join();
   // 思必驰 TTS 的 sa_destroy 在停服务时实测会 abort：
   //   terminate called without an active exception（SDK 内部线程对象没 join）
   // 它抛在 SDK 里，接不住；进程马上要退出，所以直接放弃 SDK 侧清理，
@@ -607,16 +663,23 @@ int HBAudioIo::MicphoneGetThread() {
   vec_ptr->reserve(4096);
   const bool kStressMuteMic = (getenv("MB_STRESS_MUTE_MIC") != nullptr);
   int num = 0;
-  bool last_publish = publish_;
-  // 采集停顿看门狗。RDK X5 上播放设备被反复开关 / 被 snd_pcm_drop 之后，I2S
-  // 采集流会**静默停住**：/proc 里 state 还是 RUNNING，但 hw_ptr 不前进，
-  // snd_pcm_readi 就一直阻塞且不打任何日志。表现就是"对话到一半突然说什么
-  // 都没反应，灯也不动，页面没有 ASR"（2026-11-13 15:10 现场就是 hw_ptr
-  // 三秒一步没走）。所以每次读之前先看可读帧数：连续 3 秒没有数据就
-  // drop+prepare 重启采集流；连续三次还不行就重开设备。
-  int stall_ms = 0;
-  int recover_count = 0;
-  constexpr int kStallRecoverMs = 3000;
+  std::vector<double> kws_samples;
+  kws_samples.reserve(512);
+  // 静音仅丢帧，不停 PCM。分开记录调度间隔、ALSA 错误和无数据超时。
+  using Clock = std::chrono::steady_clock;
+  auto last_loop = Clock::now();
+  auto last_read = last_loop;
+  int failures = 0;
+  auto start_capture = [&]() {
+    auto *cap = micphone_device_->handle;
+    snd_pcm_drop(cap);
+    int rc = snd_pcm_prepare(cap);
+    if (rc >= 0) rc = snd_pcm_start(cap);
+    if (rc < 0) RCLCPP_ERROR(rclcpp::get_logger("audio_io"),
+                             "采集启动失败: %s", snd_strerror(rc));
+    last_read = Clock::now();
+    return rc >= 0;
+  };
   // 采集流要显式 start（改成"avail 够了才 read"之后，read 不再负责启动流），
   // 但**不能在场外提前 start**：等大模型节点上线的那几十秒没人读 ALSA，
   // ring buffer 必然撑爆成 XRUN，开机就会报一次假的"采集流停了"。
@@ -628,106 +691,89 @@ int HBAudioIo::MicphoneGetThread() {
       llm_node_init_cv_.wait(llm_node_init_lock, [this] { return llm_node_init_ || exiting_;});
       llm_node_init_lock.unlock();
       if (exiting_) break;
-      if (!micphone_device_ || micphone_device_->handle == nullptr) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(100));
-        continue;
-      }
-      if (!stream_started) {
-        snd_pcm_drop(micphone_device_->handle);
-        snd_pcm_prepare(micphone_device_->handle);
-        snd_pcm_start(micphone_device_->handle);
-        stream_started = true;
-        stall_ms = 0;
-      }
-      {
-        snd_pcm_t *cap = micphone_device_->handle;
-        snd_pcm_sframes_t avail = snd_pcm_avail_update(cap);
-        if (avail < 0) {
-          snd_pcm_prepare(cap);
-          avail = 0;
-        }
-        if (avail < static_cast<snd_pcm_sframes_t>(frames)) {
-          stall_ms += 10;
-          if (stall_ms >= kStallRecoverMs) {
-            ++recover_count;
-            RCLCPP_ERROR(rclcpp::get_logger("audio_io"),
-                         "麦克风采集流停了 %dms（hw_ptr 不前进），第 %d 次重启采集",
-                         stall_ms, recover_count);
-            snd_pcm_drop(cap);
-            snd_pcm_prepare(cap);
-            snd_pcm_start(cap);
-            speech_engine::Instance()->flush();
-            stall_ms = 0;
-            if (recover_count % 3 == 0) {
-              RCLCPP_ERROR(rclcpp::get_logger("audio_io"),
-                           "重启采集流无效，重开麦克风设备");
-              alsa_device_deinit(micphone_device_);
-              if (alsa_device_init(micphone_device_) < 0 ||
-                  micphone_device_->handle == nullptr) {
-                RCLCPP_ERROR(rclcpp::get_logger("audio_io"),
-                             "重开麦克风设备失败，2s 后再试");
-                std::this_thread::sleep_for(std::chrono::milliseconds(2000));
-                continue;
-              }
-              frames = micphone_device_->period_size;
-              const int need = snd_pcm_frames_to_bytes(micphone_device_->handle, frames);
-              if (need > buffer_size) {          // 周期变大：按新周期重新分配
-                delete[] buffer;
-                buffer = new char[need];
-                buffer_size = need;
-              }
-              snd_pcm_start(micphone_device_->handle);
-              RCLCPP_WARN(rclcpp::get_logger("audio_io"), "麦克风设备已重开");
-            }
-          }
-          std::this_thread::sleep_for(std::chrono::milliseconds(10));
+      if (!micphone_device_) break;
+      if (failures >= 3) {
+        // 仅连续三次恢复后仍读不到帧才升级为重开；成功读一次即清零。
+        alsa_device_deinit(micphone_device_);
+        if (alsa_device_init(micphone_device_) < 0 || !micphone_device_->handle) {
+          RCLCPP_ERROR(rclcpp::get_logger("audio_io"), "重开麦克风失败，2s 后重试");
+          std::this_thread::sleep_for(std::chrono::seconds(2));
           continue;
         }
-        if (stall_ms > 0) {
-          if (stall_ms >= 500) {   // 10ms 级别的抖动是正常的，只报真正的停顿
-            RCLCPP_WARN(rclcpp::get_logger("audio_io"),
-                        "麦克风采集已恢复（刚才停了 %dms）", stall_ms);
-            recover_count = 0;
-          }
-          stall_ms = 0;
+        frames = micphone_device_->period_size;
+        const int need = snd_pcm_frames_to_bytes(micphone_device_->handle, frames);
+        if (need > buffer_size) {
+          delete[] buffer;
+          buffer = new char[need];
+          buffer_size = need;
+        }
+        failures = 0;
+        stream_started = false;
+        RCLCPP_WARN(rclcpp::get_logger("audio_io"), "连续恢复失败，已重开麦克风");
+      }
+      auto *cap = micphone_device_->handle;
+      if (!stream_started) {
+        stream_started = start_capture();
+        last_loop = Clock::now();
+        if (!stream_started) {
+          ++failures;
+          std::this_thread::sleep_for(std::chrono::milliseconds(50));
+          continue;
         }
       }
-
-      // 静音（播放中）不停止读取：把设备缓冲读空后丢弃。
-      // 原实现在这里阻塞等待解除静音，播放期间没人消费 ALSA 缓冲，
-      // 每段播放结束必然 overrun（XRUN），恢复时还要 re-prepare 丢数据。
-      bool muted;
-      {
-        std::unique_lock<std::mutex> micphone_lock(micphone_mtx_);
-        muted = micphone_stop_ || voice_disabled_.load();
+      const auto now = Clock::now();
+      const auto gap = std::chrono::duration_cast<std::chrono::milliseconds>(now - last_loop).count();
+      last_loop = now;
+      if (gap >= 60) {
+        RCLCPP_WARN(rclcpp::get_logger("audio_io"), "采集循环间隔 %ldms，PCM=%s",
+                    static_cast<long>(gap), snd_pcm_state_name(snd_pcm_state(cap)));
       }
-      if (muted) {
-        ret = alsa_device_read(micphone_device_, buffer, frames);
-        if (ret <= 0) {
-          if (ret < 0) snd_pcm_prepare(micphone_device_->handle);
-          std::this_thread::sleep_for(std::chrono::milliseconds(10));
+      const auto idle = std::chrono::duration_cast<std::chrono::milliseconds>(now - last_read).count();
+      const bool muted = micphone_stop_.load() || voice_disabled_.load();
+      const auto avail = snd_pcm_avail_update(cap);
+      const bool readable = avail >= frames;
+      ret = readable ? alsa_device_read(micphone_device_, buffer, frames) :
+                       (avail < 0 ? static_cast<int>(avail) : 0);
+      if (ret <= 0) {
+        const bool transient = ret == 0 || ret == -EAGAIN || ret == -EINTR;
+        if (transient && idle < 1000) {
+          std::this_thread::sleep_for(std::chrono::milliseconds(5));
+          continue;
         }
-        num = 0;
+        ++failures;
+        RCLCPP_WARN(rclcpp::get_logger("audio_io"),
+                    "采集恢复 cause=%s op=%s rc=%d state=%s idle=%ldms gap=%ldms muted=%d attempt=%d",
+                    transient ? "timeout" : ret == -EPIPE ? "XRUN" :
+                    ret == -ESTRPIPE ? "suspend" : "error", readable ? "read" : "avail",
+                    ret, snd_pcm_state_name(snd_pcm_state(cap)), static_cast<long>(idle),
+                    static_cast<long>(gap), int(muted), failures);
+        // 短暂溢出不清空正在识别的句子；长断流才丢弃过期上下文。
+        if (idle >= 1000) speech_engine::Instance()->flush();
+        if (ret == -ESTRPIPE && snd_pcm_resume(cap) == 0) {
+          last_read = Clock::now();
+        } else {
+          stream_started = false;
+        }
         continue;
       }
-      if(exiting_ == true) break;
-
-      ret = alsa_device_read(micphone_device_, buffer, frames);
-      if (ret <= 0) {
-        // 原实现直接 continue 空转，设备异常时会把 CPU 打满且永不恢复
-        if (ret < 0) {
-          RCLCPP_ERROR(rclcpp::get_logger("audio_io"), "alsa read failed: %d, recovering", ret);
-          snd_pcm_prepare(micphone_device_->handle);
-        }
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+      last_read = Clock::now();
+      failures = 0;
+      // 独立于 VAD 和 ASR 静音门控；沿用真人测评的左声道原始幅度。
+      if (vtn_active_ && !kStressMuteMic && !voice_disabled_ && (!muted || playing_)) {
+        const auto *pcm = reinterpret_cast<const int16_t *>(buffer);
+        kws_samples.resize(ret);
+        for (int i=0; i<ret; ++i) kws_samples[i] = pcm[2*i];
+        FeedKeyword(kws_samples.data(), kws_samples.size());
+      }
+      // 逐轮唤醒时，唤醒前只给 VTN 送音频，不启动 VAD、思考灯和 ASR。
+      if (muted || micphone_stop_.load() || voice_disabled_.load() || !publish_ ||
+          (continuous_wake_mode_ && !wake_once_)) {
         num = 0;
         vec_ptr->clear();
         continue;
       }
-      RCLCPP_DEBUG(rclcpp::get_logger("audio_io"), "capture audio buffer_size:%d",
-                  buffer_size);
       audio_num_++;
-      int data_audio_size = buffer_size / 2 / 2;
+      const int data_audio_size = ret;  // 短读时只处理实际返回的帧
       int16_t *src_ptr = (int16_t *)buffer;
 
       // 麦克风电平打点 + 无信号看门狗：「说了没反应，也不报错」时，先要能分清
@@ -970,12 +1016,59 @@ void HBAudioIo::OpenMic() {
       std::chrono::steady_clock::now().time_since_epoch()).count());
 }
 
-//ASR数据发布函数，提供ASR内容以及KWS检测内容
-void HBAudioIo::PubASRDataFunc(std::string cmd_word, std::string key_word) {
+void HBAudioIo::FeedKeyword(const double *samples, size_t count) {
+  if (voice_disabled_ || (micphone_stop_ && !playing_)) return;
+  vtn_.Feed(samples, count);
+}
+
+void HBAudioIo::OnKeyword(const std::string &word) {
+  std::lock_guard<std::mutex> guard(wake_mode_mutex_);
+  if (!vtn_active_ || voice_disabled_ || selftest_stop_) return;
+  if (playing_) {
+    if (word != "停止播放" || interrupt_play_) return;
+    // 不让播报内容里提到的命令触发自打断。
+    {
+      std::lock_guard<std::mutex> lk(recent_tts_mtx_);
+      const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
+          std::chrono::steady_clock::now().time_since_epoch()).count();
+      for (const auto &t : recent_tts_texts_)
+        if (now-t.first < kRecentTtsTtlMs && t.second.find(word)!=std::string::npos) return;
+    }
+    RCLCPP_WARN(get_logger(), "[KWS] 停止播放 → 打断");
+    InterruptPlayback();
+    return;
+  }
+  if (micphone_stop_) return;
+  if (word == "结束对话") {
+    publish_ = false;
+    wake_once_ = false;
+  } else if (word != "停止播放") {
+    publish_ = true;
+    wake_once_ = true;
+  }
+  if (word == "你好地瓜" || word == "结束对话") {
+    std_msgs::msg::String hit;
+    hit.data = word;
+    kws_hit_pub_->publish(hit);
+  }
+  // 仅消费控制词，不把它发给大模型。休眠时继续给 VTN 送音频。
+  speech_engine::Instance()->flush();
+  speech_agent_asr_.Reset();
+  SetThinkLamp(false);
+#ifdef USE_LIGHT_CONTROL
+  if (!publish_) lamp.set_lamp_effects(LightMode::Breathing);
+  else lamp.set_all_same_color(0, 0, 255);
+#endif
+  RCLCPP_WARN(get_logger(), "[KWS] %s → %s", word.c_str(), publish_ ? "对话" : "休眠");
+}
+
+//ASR 只发布普通对话，关键词由 VTN 处理。
+void HBAudioIo::PubASRDataFunc(std::string cmd_word) {
   // VAD 一触发就把灯点成「思考」了（提前 2~3 秒）。这句要是被下面的过滤拦掉、
   // 不会交给大模型，就得把灯收回常亮蓝，否则一直停在思考态。
   auto lamp_idle = [this]() { SetThinkLamp(false); };
   if (voice_disabled_.load()) { lamp_idle(); return; }   // 语音功能关着：识别到了也不发
+  if (!publish_ || micphone_stop_) return;
   if (utf8_length(cmd_word) < 2) { lamp_idle(); return; }
   if (playing_.load()) {
     // 正在放音：麦克风本该是关的，漏进来的只可能是我们自己的声音
@@ -1028,87 +1121,20 @@ void HBAudioIo::PubASRDataFunc(std::string cmd_word, std::string key_word) {
   // 中英文都放行：思必驰识别模型是中英混的（ch_en），英文句子也照常送大模型
   if(containsChinese(cmd_word) == false && hasLatinLetters(cmd_word) == false) { lamp_idle(); return; }
   
-  // continuous_wake_mode_为持续唤醒模型，即所有对话需要通过唤醒词实现交互
-  if (continuous_wake_mode_ == false){
-    MuteForThink();
-    accept_tts_.store(true);   // 用户开口了，下一轮 TTS 重新接收
-
-    //除结束对话外，其他关键词视为唤醒
-    if (key_word == "结束对话" || key_word == "束对话"){
-      RCLCPP_WARN(rclcpp::get_logger("audio_io"), "进入休眠模式，可通过“你好地瓜”唤醒");
-      publish_ = false;
-    } else if (key_word == cmd_word){
-      RCLCPP_WARN(rclcpp::get_logger("audio_io"), "已唤醒，可以开始对话");
-      publish_ = true;
-    }
-    
-    if (publish_ == true){
-      if (key_word == cmd_word){
-        SetThinkLamp(false);      // 只有唤醒词：常亮待机
-        OpenMic();
-        return;
-      }
-      SetThinkLamp(true);       // 兜底：VAD 回调没覆盖到的路径也点亮
-      RCLCPP_WARN(rclcpp::get_logger("audio_io"), "recv cmd word:%s", cmd_word.c_str());
-      audio_msg::msg::SmartAudioData::UniquePtr frame(new audio_msg::msg::SmartAudioData());
-      frame->frame_type.value = frame->frame_type.SMART_AUDIO_TYPE_CMD_WORD;
-      frame->cmd_word = cmd_word;
-      auto message = std::make_unique<std_msgs::msg::String>();
-      message->data = cmd_word;
-      {
-        std_msgs::msg::Int32 cmsg;
-        cmsg.data = static_cast<int32_t>(speech_engine::Instance()->last_asr_cost_ms());
-        asr_cost_publisher_->publish(cmsg);
-      }
-      asr_msg_publisher_->publish(std::move(message));
-    } else {
-      OpenMic();
-      #ifdef USE_LIGHT_CONTROL
-      lamp_thinking_.store(false);
-      lamp.set_lamp_effects(LightMode::Breathing);
-      #endif
-    }
-  } else {
-    static bool has_wakeup = false;
-    if(key_word == "结束对话" || key_word == "束对话") return;
-    //若仅有唤醒词，则将has_wakeup置为true并退出，等待下一轮语音输入
-    //否则则查看是否带有唤醒词，若有则剔除关键词，发送内容
-    if(key_word == cmd_word) {
-      has_wakeup = true;
-      #ifdef USE_LIGHT_CONTROL
-      lamp.set_blink(2, 0, 0, 255);
-      #endif
-      return;
-    } else {
-      if (cmd_word.find(key_word) != std::string::npos && key_word != ""){
-        size_t pos = 0;
-        while ((pos = cmd_word.find(key_word, pos)) != std::string::npos) {
-            cmd_word.erase(pos, key_word.length());
-        }
-        has_wakeup = true;
-      }
-    
-    }
-    if(has_wakeup == true){
-
-      MuteForThink();
-
-      SetThinkLamp(true);       // 兜底：VAD 回调没覆盖到的路径也点亮
-      RCLCPP_WARN(rclcpp::get_logger("audio_io"), "recv cmd word:%s", cmd_word.c_str());
-      audio_msg::msg::SmartAudioData::UniquePtr frame(new audio_msg::msg::SmartAudioData());
-      frame->frame_type.value = frame->frame_type.SMART_AUDIO_TYPE_CMD_WORD;
-      frame->cmd_word = cmd_word;
-      auto message = std::make_unique<std_msgs::msg::String>();
-      message->data = cmd_word;
-      {
-        std_msgs::msg::Int32 cmsg;
-        cmsg.data = static_cast<int32_t>(speech_engine::Instance()->last_asr_cost_ms());
-        asr_cost_publisher_->publish(cmsg);
-      }
-      asr_msg_publisher_->publish(std::move(message));
-      has_wakeup = false;
-    }
+  if (continuous_wake_mode_ && !wake_once_.exchange(false)) {
+    lamp_idle();
+    return;
   }
+  MuteForThink();
+  accept_tts_.store(true);
+  SetThinkLamp(true);
+  RCLCPP_WARN(get_logger(), "recv cmd word:%s", cmd_word.c_str());
+  auto message = std::make_unique<std_msgs::msg::String>();
+  message->data = std::move(cmd_word);
+  std_msgs::msg::Int32 cost;
+  cost.data = static_cast<int32_t>(speech_engine::Instance()->last_asr_cost_ms());
+  asr_cost_publisher_->publish(cost);
+  asr_msg_publisher_->publish(std::move(message));
 }
 
 //TTS线程
@@ -1330,6 +1356,7 @@ void HBAudioIo::SetSpeakerVolume(int percent) {
 // 一段话播完（队列空了）或收到 end：静音一小会儿再开麦。
 // 扬声器余音+房间混响会被麦克风收进来，否则机器人会"听到自己说的话"。
 void HBAudioIo::FinishPlayback() {
+  alsa_.reset();  // 只释放本轮播放句柄，采集流始终运行
   interrupt_play_.store(false);
   playing_.store(false);
   std::this_thread::sleep_for(std::chrono::milliseconds(kPostPlaybackSilenceMs));
@@ -1380,6 +1407,11 @@ int HBAudioIo::SpeakerThread() {
     playback_queue_.pop();
     playback_queue_lock.unlock();
     if(item.playback == false){
+      // 云端会连发两个 end。首次结束已经开麦，不能再次 flush 新一句。
+      if (!playing_.load() && !micphone_stop_.load()) {
+        RCLCPP_DEBUG(this->get_logger(), "忽略重复播报结束标记");
+        continue;
+      }
       FinishPlayback();
       continue;
     }
@@ -1396,18 +1428,21 @@ int HBAudioIo::SpeakerThread() {
       cmsg.data = static_cast<int32_t>(now_ms - tts_reply_t0_ms_.load());
       tts_cost_publisher_->publish(cmsg);
     }
-    {
-      sherpa_onnx::AlsaPlay alsa(micphone_name_.c_str(), item.sample_rate > 0 ? item.sample_rate : 16000);
-      alsa.SetGainSource(&speaker_gain_);
-      alsa.SetStopSource(&interrupt_play_);
-      if (!item.samples.empty()) {
-          alsa.Play(item.samples);
+    if (!item.samples.empty()) {
+      const int rate = item.sample_rate > 0 ? item.sample_rate : 16000;
+      if (!alsa_ || playback_rate_ != rate) {
+        alsa_.reset();  // 独占设备须先关旧句柄再开新句柄
+        alsa_.reset(new sherpa_onnx::AlsaPlay(micphone_name_.c_str(), rate));
+        playback_rate_ = rate;
+        alsa_->SetGainSource(&speaker_gain_);
+        alsa_->SetStopSource(&interrupt_play_);
       }
-      if (interrupt_play_.load()) {
-        FinishPlayback();
-        continue;
-      }
-      alsa.Drain();
+      alsa_->Play(item.samples);
+      if (!interrupt_play_.load()) alsa_->Drain();
+    }
+    if (interrupt_play_.load()) {
+      FinishPlayback();
+      continue;
     }
     // 兜底：不依赖 end 标记，但也不能"队列一空就开麦"——一轮回答是
     // 逐句合成播放的，句与句之间队列本来就会空几秒，一空就开麦会导致

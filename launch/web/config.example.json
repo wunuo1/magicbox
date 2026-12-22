@@ -21,7 +21,7 @@
     "asr_engine": "speech_agent",
     "asr_warmup_delay": 5,
     "asr_min_free_mb": 1800,
-    "kws_config": "dep/sherpa-onnx/sherpa-onnx-kws-zipformer-wenetspeech-3.3M-2024-01-01",
+    "kws_config": "dep/speech_agent_audio",
     "continuous_wake_mode": false,
     "speaker_volume": 27,
     "backend": "local",

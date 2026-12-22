@@ -374,6 +374,27 @@ def asr_sdk_root():
     return "/opt/tros/%s/lib/speech_agent_asr" % distro
 
 
+def voice_license_files():
+    # 只检查本机文件元数据，不读取授权内容，也不代表 SDK 已验签。
+    def check(root, paths):
+        count = 0
+        for rel in paths:
+            try:
+                import stat
+                info = os.stat(os.path.join(root, rel))
+                if stat.S_ISREG(info.st_mode) and info.st_size > 0:
+                    count += 1
+            except FileNotFoundError:
+                continue
+            except OSError:
+                return 'unknown'
+        return 'present' if count == len(paths) else ('partial' if count else 'missing')
+
+    return {'asr': check(asr_sdk_root(), ['logs/device_license']),
+            'tts': check(_tts_sdk_root(), ['logs/device_license',
+                                          'resource/engine/tts/license/device_license'])}
+
+
 def voice_asr_get():
     voice = (mbconfig.load().get("voice") or {})
     engine = (voice.get("asr_engine") or "sensevoice").strip().lower()
@@ -547,6 +568,7 @@ def voice_backend_get():
             "system_prompt": voice.get("system_prompt") or "",
             "history_turns": int(voice.get("history_turns") or 3),
             "greeting": voice.get("cute_words") or "",
+            "continuous_wake_mode": bool(voice.get("continuous_wake_mode", False)),
             "local_model": ("config/" + cur) if cur else "",
             "models": models,
             "dir": os.path.join(mbconfig.ROOT, "config")}
@@ -564,6 +586,13 @@ def voice_backend_save(payload):
         voice["backend"] = backend
     switched_model = False
     greeting_changed = False
+    wake_changed = False
+    if "continuous_wake_mode" in payload:
+        wake = payload["continuous_wake_mode"]
+        if not isinstance(wake, bool):
+            return 400, {"ok": False, "error": "唤醒词设置必须为布尔值"}
+        wake_changed = wake != voice.get("continuous_wake_mode", False)
+        voice["continuous_wake_mode"] = wake
     local_model = (payload.get("local_model") or "").strip()
     if local_model:
         name = os.path.basename(local_model)
@@ -619,6 +648,8 @@ def voice_backend_save(payload):
                 else "已切换到本地模型，点下面的「保存并重启语音功能」才会生效")
     elif switched_model:
         note = "本地模型已切换，点下面的「保存并重启语音功能」才会生效"
+    elif wake_changed:
+        note = "对话设定已保存，重启语音功能后生效"
     elif greeting_changed:
         note = "开场白已保存，重启语音功能后生效"
     else:
@@ -1728,6 +1759,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(200, vlm_state())
         if path == "/api/voice/backend":
             return self._json(200, voice_backend_get())
+        if path == "/api/voice/license-files":
+            return self._json(200, voice_license_files())
         if path == "/api/voice/tts":
             return self._json(200, voice_tts_get())
         if path == "/api/voice/asr":

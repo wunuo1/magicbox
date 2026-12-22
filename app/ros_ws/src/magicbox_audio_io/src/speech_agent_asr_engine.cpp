@@ -43,9 +43,9 @@ void SpeechAgentAsrEngine::OnText(const char *text, int is_final, void *user) {
   auto *self = ctx->self;
   // 迟到的回调（上一句的 final 在我们放弃等待之后才来）不能算到当前这句头上，
   // 否则会出现"答非所问 / 串台 / 空文本但下一句莫名其妙有字"。
-  if (ctx->gen != self->gen_.load()) {
+  if (ctx->gen.load() != self->gen_.load()) {
     if (getenv("MB_ASR_DEBUG") != nullptr) {
-      fprintf(stdout, "STALE\tgen=%ld\tcur=%ld\t%s\n", ctx->gen,
+      fprintf(stdout, "STALE\tgen=%ld\tcur=%ld\t%s\n", ctx->gen.load(),
               self->gen_.load(), text);
       fflush(stdout);
     }
@@ -109,6 +109,7 @@ bool SpeechAgentAsrEngine::Init(const std::string &sdk_root) {
   write_ = reinterpret_cast<SaWriteFn>(dlsym(lib_handle_, "sa_asr_write"));
   finish_ = reinterpret_cast<SaFinishFn>(dlsym(lib_handle_, "sa_asr_finish"));
   destroy_ = reinterpret_cast<SaDestroyFn>(dlsym(lib_handle_, "sa_asr_destroy"));
+  reset_ = reinterpret_cast<SaResetFn>(dlsym(lib_handle_, "sa_asr_reset"));
   if (create_ == nullptr || write_ == nullptr || finish_ == nullptr ||
       destroy_ == nullptr) {
     last_error_ = "libasr_sdk 缺少 sa_asr_create/write/finish/destroy 符号";
@@ -119,6 +120,27 @@ bool SpeechAgentAsrEngine::Init(const std::string &sdk_root) {
     closing_ = false;
     end_done_ = false;
     end_text_.clear();
+  }
+  // 会话在初始化时就建好（和官方节点一致）：新版 SDK(>=1.0.1) 的 create 要加载
+  // 模型，一次约 20~30s，不能每句都付这个代价；建好后每句用 sa_asr_reset 复用。
+  // 旧版 SDK 没有 reset，就退化回旧的每句 destroy/create（create 很快）。
+  handle_ctx_ = new CallbackCtx(this, 0);
+  cb_ctxs_.push_back(std::unique_ptr<CallbackCtx>(handle_ctx_));
+  {
+    auto t0 = std::chrono::steady_clock::now();
+    int rc = create_(&handle_, &SpeechAgentAsrEngine::OnText, handle_ctx_);
+    const long ms = static_cast<long>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - t0).count());
+    if (rc != 0 || handle_ == nullptr) {
+      last_error_ = "sa_asr_create 失败 rc=" + std::to_string(rc);
+      handle_ = nullptr;
+      handle_ctx_ = nullptr;
+      return false;
+    }
+    std::cout << "[speech_agent_asr] 会话已建立(" << ms << "ms)，"
+              << (reset_ != nullptr ? "支持 reset 复用" : "旧 SDK 无 reset，每句重建")
+              << std::endl;
   }
   worker_ = std::thread(&SpeechAgentAsrEngine::WorkerLoop, this);
   ready_ = true;
@@ -303,8 +325,10 @@ std::string SpeechAgentAsrEngine::Recognize(const std::vector<double> &samples) 
 /* ---------------------------- 工作线程 ---------------------------- */
 
 void SpeechAgentAsrEngine::WorkerLoop() {
-  void *handle = nullptr;
-  bool finished = false;   // 当前 handle 是否已经 finish 过（还没销毁）
+  // 会话句柄 handle_ 在 Init 里建好；有 sa_asr_reset 时整段进程复用，
+  // 旧 SDK（没有 reset）才每句 destroy/create。
+  bool finished = false;   // 当前会话已经 finish（还没回收）
+  bool clean = true;       // 句柄是新建/reset 后的干净状态，可直接喂下一句
   uint64_t write_errors = 0;
   auto t_start = std::chrono::steady_clock::now();
   long feed_ms = 0;      // 这一句的音频总时长（毫秒）
@@ -321,7 +345,7 @@ void SpeechAgentAsrEngine::WorkerLoop() {
   long dump_total = 0;            // 已落盘的样本数（= 文件字节数 / 2）
 
   auto write_frame = [&](const int16_t *pcm, size_t n, const char *what) -> int {
-    if (handle == nullptr || finished || pcm == nullptr || n == 0) return 0;
+    if (handle_ == nullptr || finished || pcm == nullptr || n == 0) return 0;
     int wr = -1;
     if (dump_path != nullptr) {
       if (dump_fp == nullptr) {
@@ -334,7 +358,7 @@ void SpeechAgentAsrEngine::WorkerLoop() {
       }
     }
     try {
-      wr = write_(handle, pcm, n * sizeof(int16_t));
+      wr = write_(handle_, pcm, n * sizeof(int16_t));
     } catch (const std::exception &e) {
       std::cerr << "[speech_agent_asr] " << what << " write 抛异常: " << e.what() << std::endl;
       wr = -1;
@@ -345,7 +369,7 @@ void SpeechAgentAsrEngine::WorkerLoop() {
     return wr;
   };
   auto flush_pending = [&](bool pad) {
-    if (pending.empty() || handle == nullptr || finished) {
+    if (pending.empty() || handle_ == nullptr || finished) {
       pending.clear();
       return;
     }
@@ -436,8 +460,10 @@ void SpeechAgentAsrEngine::WorkerLoop() {
   }();
   bool need_create_settle = false;
   auto after_destroy = [&](const char *what) {
-    handle = nullptr;
+    handle_ = nullptr;
+    handle_ctx_ = nullptr;
     finished = false;
+    clean = false;
     need_create_settle = true;
     (void)what;
   };
@@ -450,6 +476,33 @@ void SpeechAgentAsrEngine::WorkerLoop() {
     std::cout << "[speech_agent_asr] " << what << " destroy→create 静置 "
               << kSettleMs << "ms" << std::endl;
     need_create_settle = false;
+  };
+
+  // 一句结束后的回收：有 sa_asr_reset 就清空状态、保留句柄（新版官方做法），
+  // 否则退回销毁（下次 kStart 再 create）。返回 true 表示会话可复用。
+  auto recycle_session = [&](const char *what) -> bool {
+    finished = true;
+    if (reset_ != nullptr && handle_ != nullptr) {
+      int rr = -1;
+      try {
+        rr = reset_(handle_);
+      } catch (const std::exception &e) {
+        std::cerr << "[speech_agent_asr] " << what << " reset 抛异常: " << e.what()
+                  << std::endl;
+      } catch (...) {
+        std::cerr << "[speech_agent_asr] " << what << " reset 抛未知异常" << std::endl;
+      }
+      if (rr == 0) {
+        finished = false;
+        clean = true;   // 已清空，下一句直接复用
+        return true;
+      }
+      std::cerr << "[speech_agent_asr] " << what << " sa_asr_reset 失败 rc=" << rr
+                << std::endl;
+    }
+    safe_destroy(handle_, what);
+    after_destroy(what);
+    return false;
   };
 
   // 收尾闸门：destroy 之前必须等上一句自己的 final 回调。
@@ -504,43 +557,41 @@ void SpeechAgentAsrEngine::WorkerLoop() {
 
     switch (item.type) {
       case Cmd::kQuit:
-        if (handle != nullptr) {
-          if (!finished) {
+        if (handle_ != nullptr) {
+          if (!finished && !clean) {
             flush_pending(true);
-            safe_finish(handle, "退出时");
+            safe_finish(handle_, "退出时");
           }
-          safe_destroy(handle, "退出时");
-          handle = nullptr;
+          safe_destroy(handle_, "退出时");
+          handle_ = nullptr;
+          handle_ctx_ = nullptr;
           finished = false;
+          clean = false;
         }
         return;
 
       case Cmd::kStart:
-        if (handle != nullptr) {          // 上一句的会话还留着（正常收尾或没收干净）
+        if (handle_ != nullptr && !clean) {  // 上一句没收干净（异常路径，正常走 kEnd）
           if (!finished && feed_ms >= kFinishMinMs) {
             flush_pending(true);
             drain_before_finish("上一句");
-            safe_finish(handle, "上一句");
-            // 等到它的 final（= SDK 解码线程收尾结束），再销毁才安全
+            safe_finish(handle_, "上一句");
+            // 等到它的 final（= SDK 解码线程收尾结束），再回收才安全
             wait_final(kFinalGraceMs, "上一句");
           } else if (!finished) {
-            // 没喂够音频：SDK 不会给 final，finish 只会空等几分钟，直接销毁
-            std::cerr << "DESTROY\tshort=" << feed_ms << "ms（跳过 finish，没有 final 也安全）"
+            // 没喂够音频：SDK 不会给 final，finish 只会空等几分钟
+            std::cerr << "DESTROY\tshort=" << feed_ms << "ms（跳过 finish）"
                       << std::endl;
           } else if (!final_seen_.load()) {
-            // 已经 finish 过（走的 kEnd），但 End() 可能是超时返回的——
-            // SDK 解码线程还在 sRecAudioWrite。以前这里直接 destroy，
-            // 14:05:55 那次崩溃就是 destroy 后 1ms create，3s 后 finish 踩堆。
             wait_final(kFinalGraceMs, "上一句(已finish)");
           }
-          safe_destroy(handle, "上一句");
-          after_destroy("上一句");
-          {
-            std::lock_guard<std::mutex> el(end_mutex_);
-            end_done_ = false;          // 清掉上一句的 final 标记，别让新句子"直接就绪"
-            end_text_.clear();
-            final_seen_ = false;
-          }
+          recycle_session("上一句");
+        }
+        {
+          std::lock_guard<std::mutex> el(end_mutex_);
+          end_done_ = false;          // 清掉上一句的 final 标记，别让新句子"直接就绪"
+          end_text_.clear();
+          final_seen_ = false;
         }
         {
           std::lock_guard<std::mutex> tl(text_mutex_);
@@ -552,30 +603,49 @@ void SpeechAgentAsrEngine::WorkerLoop() {
         pending.clear();
         abandoned_.store(false);   // 新一句开始，Reset 标记复位
         t_start = std::chrono::steady_clock::now();
-        before_create("开句");
-        {
-          auto t0 = std::chrono::steady_clock::now();
-          int rc = -1;
-          // 本句的会话代际：回调里用它判断"这是不是当前这句"
+        if (handle_ != nullptr) {
+          // 复用上一句 reset 好的会话：不 create（新版 create 要 ~20-30s）。
+          // 只把回调代际切到本句，旧句迟到的回调会被 OnText 丢掉。
           const long my_gen = ++gen_;
-          cb_ctxs_.push_back(CallbackCtx{this, my_gen});
-          // 不回收旧 ctx：SDK 可能在任何时刻回调，释放即 use-after-free（24B/句，无所谓）
-          CallbackCtx *cb_user = &cb_ctxs_.back();
-          try {
-            rc = create_(&handle, &SpeechAgentAsrEngine::OnText, cb_user);
-          } catch (const std::exception &e) {
-            std::cerr << "[speech_agent_asr] create 抛异常: " << e.what() << std::endl;
-            handle = nullptr;
-          } catch (...) {
-            std::cerr << "[speech_agent_asr] create 抛未知异常" << std::endl;
-            handle = nullptr;
-          }
-          if (rc != 0 || handle == nullptr) {
-            std::cerr << "[speech_agent_asr] sa_asr_create 失败" << std::endl;
-            handle = nullptr;
-          } else if (getenv("MB_ASR_DEBUG") != nullptr) {
-            fprintf(stdout, "STREAM\tcreate=%ldms\n", MsSince(t0));
+          if (handle_ctx_ != nullptr) handle_ctx_->gen.store(my_gen);
+          finished = false;
+          clean = false;
+          if (getenv("MB_ASR_DEBUG") != nullptr) {
+            fprintf(stdout, "STREAM\treuse\n");
             fflush(stdout);
+          }
+        } else {
+          before_create("开句");
+          {
+            auto t0 = std::chrono::steady_clock::now();
+            int rc = -1;
+            // 本句的会话代际：回调里用它判断"这是不是当前这句"
+            const long my_gen = ++gen_;
+            CallbackCtx *ctx = new CallbackCtx(this, my_gen);
+            handle_ctx_ = ctx;
+            // 不回收旧 ctx：SDK 可能在任何时刻回调，释放即 use-after-free
+            cb_ctxs_.push_back(std::unique_ptr<CallbackCtx>(ctx));
+            try {
+              rc = create_(&handle_, &SpeechAgentAsrEngine::OnText, ctx);
+            } catch (const std::exception &e) {
+              std::cerr << "[speech_agent_asr] create 抛异常: " << e.what() << std::endl;
+              handle_ = nullptr;
+            } catch (...) {
+              std::cerr << "[speech_agent_asr] create 抛未知异常" << std::endl;
+              handle_ = nullptr;
+            }
+            if (rc != 0 || handle_ == nullptr) {
+              std::cerr << "[speech_agent_asr] sa_asr_create 失败" << std::endl;
+              handle_ = nullptr;
+              handle_ctx_ = nullptr;
+            } else {
+              finished = false;
+              clean = false;
+              if (getenv("MB_ASR_DEBUG") != nullptr) {
+                fprintf(stdout, "STREAM\tcreate=%ldms\n", MsSince(t0));
+                fflush(stdout);
+              }
+            }
           }
         }
         if (dump_path != nullptr) {
@@ -588,7 +658,7 @@ void SpeechAgentAsrEngine::WorkerLoop() {
         // SDK write_audio 内部按 1280 字节（640 样本）切帧，余数留着。
         // 我们这边也只写整帧：不足的尾巴攒着，End 时再补零 flush。
         // 已经 finish 过的会话不能再写。
-        if (handle != nullptr && !finished && !item.data.empty()) {
+        if (handle_ != nullptr && !finished && !item.data.empty()) {
           pending.insert(pending.end(), item.data.begin(), item.data.end());
           size_t off = 0;
           while (off + kSdkFrame <= pending.size()) {
@@ -601,10 +671,9 @@ void SpeechAgentAsrEngine::WorkerLoop() {
             if (write_errors >= 30) {
               pending.clear();
               drain_before_finish("写坏了");
-              safe_finish(handle, "写坏了");
+              safe_finish(handle_, "写坏了");
               wait_final(kFinalGraceMs, "写坏了");
-              safe_destroy(handle, "写坏了");
-              after_destroy("写坏了");
+              recycle_session("写坏了");
               write_errors = 0;
               break;
             }
@@ -615,7 +684,7 @@ void SpeechAgentAsrEngine::WorkerLoop() {
         }
         t_feed_done = std::chrono::steady_clock::now();
         fed_since_start = true;
-        if (handle != nullptr && !finished && feed_ms > 0) {
+        if (handle_ != nullptr && !finished && feed_ms > 0) {
           const long wall = MsSince(t_start);
           if (feed_ms > wall + 80) {
             std::this_thread::sleep_for(
@@ -626,7 +695,7 @@ void SpeechAgentAsrEngine::WorkerLoop() {
 
       case Cmd::kEnd: {
         std::string out;
-        if (handle != nullptr && !finished) {
+        if (handle_ != nullptr && !finished) {
           flush_pending(true);
           drain_before_finish("收尾");
           // 注意：**任何情况下都先 finish 再 destroy**。思必驰 SDK 被
@@ -636,7 +705,7 @@ void SpeechAgentAsrEngine::WorkerLoop() {
           // "finishing session" 的会话，紧接着的下一次 finish 就崩）。
           {
             auto t_fin = std::chrono::steady_clock::now();
-            safe_finish(handle, "收尾");
+            safe_finish(handle_, "收尾");
             wait_final(kFinalGraceMs, "收尾");
             const long fin_ms = MsSince(t_fin);
             {
@@ -656,9 +725,9 @@ void SpeechAgentAsrEngine::WorkerLoop() {
             // sRecAudioWrite。必须在这里销毁：17:29 那次 finish 后把会话
             // 挂过整段 TTS（58s），下一句 destroy→create→finish 立刻
             // sRecAudioWrite bad_alloc。僵尸会话比「finish 后马上 destroy」更毒。
-            finished = true;
-            safe_destroy(handle, "收尾");
-            after_destroy("收尾");
+            // 回收：有 reset 就清空复用（不销毁），没有才销毁。官方做法是
+            // finish → reset，会话句柄整段进程只 create 一次。
+            recycle_session("收尾");
 
             // MB_ASR_FINISH_SETTLE_MS：压测 A/B 用，默认 0
             if (const char *sv = getenv("MB_ASR_FINISH_SETTLE_MS")) {
@@ -693,19 +762,18 @@ void SpeechAgentAsrEngine::WorkerLoop() {
       }
 
       case Cmd::kAbort:
-        if (handle != nullptr) {
+        if (handle_ != nullptr) {
           // 喂过音频太少的会话不要 finish：SDK 对这种会话不吐 final。
           if (!finished && feed_ms >= kFinishMinMs) {
             flush_pending(true);
             drain_before_finish("取消");
-            safe_finish(handle, "取消");
+            safe_finish(handle_, "取消");
             wait_final(kFinalGraceMs, "取消");
           } else if (!finished) {
-            std::cerr << "ABORT\tshort=" << feed_ms << "ms（不 finish，直接销毁）"
+            std::cerr << "ABORT\tshort=" << feed_ms << "ms（不 finish，直接 recycle）"
                       << std::endl;
           }
-          safe_destroy(handle, "取消");
-          after_destroy("取消");
+          recycle_session("取消");
         }
         {
           std::lock_guard<std::mutex> tl(text_mutex_);
@@ -715,10 +783,26 @@ void SpeechAgentAsrEngine::WorkerLoop() {
         break;
     }
   }
+  // Shutdown() 不 push kQuit，而是 ready_=false 让上面的 wait 直接 break；
+  // 走到这里时复用着的会话句柄还在，必须在这里销毁，否则 deinit 时 SDK 会踩空。
+  if (handle_ != nullptr) {
+    if (!finished && !clean) {
+      flush_pending(true);
+      safe_finish(handle_, "退出时");
+    }
+    safe_destroy(handle_, "退出时");
+    handle_ = nullptr;
+    handle_ctx_ = nullptr;
+  }
 }
 
 void SpeechAgentAsrEngine::Shutdown() {
   if (!ready_.load() && worker_.joinable() == false) {
+    if (handle_ != nullptr && destroy_ != nullptr) {
+      destroy_(handle_);
+      handle_ = nullptr;
+      handle_ctx_ = nullptr;
+    }
     if (deinit_ != nullptr && lib_handle_ != nullptr) {
       deinit_(lib_handle_);
       lib_handle_ = nullptr;
@@ -737,4 +821,5 @@ void SpeechAgentAsrEngine::Shutdown() {
   write_ = nullptr;
   finish_ = nullptr;
   destroy_ = nullptr;
+  reset_ = nullptr;
 }

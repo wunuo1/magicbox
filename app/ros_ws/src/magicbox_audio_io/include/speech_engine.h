@@ -13,10 +13,11 @@
 
 #include "sense-voice.h"
 #include "silero-vad.h"
-#include "sherpa_kws.h"
+#include <string>
+#include <vector>
 #include "speech_agent_asr.h"
 
-using ASRCallBackFunc = std::function<void(std::string, std::string)>;
+using ASRCallBackFunc = std::function<void(std::string)>;
 
 
 // /**
@@ -101,7 +102,7 @@ class speech_engine {
     return engine;
   }
   ~speech_engine(){}
-  int Init(const std::string &cfg_path, const std::string &kws_cfg_path, ASRCallBackFunc cmd_func);
+  int Init(const std::string &cfg_path, ASRCallBackFunc cmd_func);
   int DeInit();
   int Start();
   int Stop();
@@ -136,19 +137,14 @@ class speech_engine {
   // 只在处理线程里调用：把 VAD/分段状态清零
   void reset_stream_state();
   void process(void);
-  void handle_audio_chunk(std::shared_ptr<std::vector<double>> &data,
-                          const std::vector<std::string> &key_words_list);
-  void run_asr(std::shared_ptr<std::vector<double>> data,
-               const std::vector<std::string> &key_words_list);
+  void handle_audio_chunk(std::shared_ptr<std::vector<double>> &data);
+  void run_asr(std::shared_ptr<std::vector<double>> data, bool builtin_only = false);
   // 流式识别（思必驰）：开口就建会话、边说边喂，说完只等尾巴
-  void stream_finish(std::shared_ptr<std::vector<double>> &data,
-                     const std::vector<std::string> &key_words_list);
-  void emit_result(const std::string &text,
-                   std::shared_ptr<std::vector<double>> &data,
-                   const std::vector<std::string> &key_words_list);
+  void stream_finish(std::shared_ptr<std::vector<double>> &data);
+  void emit_result(const std::string &text);
 
  private:
-  speech_engine():sherpa_kws_(){}
+  speech_engine() = default;
   speech_engine(const speech_engine &);
   speech_engine &operator=(const speech_engine &);
 
@@ -228,7 +224,6 @@ class speech_engine {
   std::chrono::system_clock::time_point vad_pre;
   std::chrono::system_clock::time_point vad_send;
   std::chrono::system_clock::time_point vad_stop;
-  SherpaKWS sherpa_kws_;
   SpeechAgentASR *speech_agent_asr_ = nullptr;
 };
 

@@ -202,7 +202,8 @@ void AlsaPlay::Drain() {
         // 判断是否连续相同
         if (delay == last_delay) {
             ++same_count;
-            if (same_count >= 3) {
+            if (same_count >= 64)  // 3×3ms 短于 X5 的一个硬件周期，避免提前截尾
+            {
                 break;
             }
         } else {

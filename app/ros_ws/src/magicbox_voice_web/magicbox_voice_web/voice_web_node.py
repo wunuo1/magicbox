@@ -46,9 +46,9 @@ from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from std_msgs.msg import Bool, Int32, String
 
 try:
-    from std_srvs.srv import Trigger
+    from std_srvs.srv import Trigger, SetBool
 except Exception:                       # noqa: BLE001
-    Trigger = None
+    Trigger = SetBool = None
 
 import os
 
@@ -74,6 +74,7 @@ class ConversationStore:
 
     def __init__(self, max_turns=100):
         self._lock = threading.Lock()
+        self._kws_until = {}
         self._turns = []
         self._max_turns = max_turns
         self._version = 0
@@ -226,10 +227,17 @@ class ConversationStore:
 
     # ---------- 读取 ----------
 
+    def on_keyword(self, msg):
+        if msg.data in ('你好地瓜', '结束对话'):
+            with self._lock:
+                self._kws_until[msg.data] = time.monotonic() + 2.0
+
     def snapshot(self):
         with self._lock:
             return {
                 'version': self._version,
+                'kws_hits': [word for word, until in self._kws_until.items()
+                             if until > time.monotonic()],
                 'turns': [dict(t) for t in self._turns],
                 'open': self._open is not None,
                 'asr_ready': None,
@@ -261,7 +269,10 @@ class VoiceWebNode(Node):
         reply_topic = str(self.get_parameter('reply_topic').value)
 
         self.create_subscription(String, asr_topic, self._on_asr, 10)
-        self.create_subscription(String, reply_topic, self._on_reply, 10)
+        # 回复按句连发：云端后端拿到整段回答后一次能突发出十几条（再加两条 end），
+        # 队列只有 10 时 Python 回调稍慢就会丢句——页面少几句话、语音却全念了。
+        # 队列留足，保证显示内容和大模型输出/语音一致。
+        self.create_subscription(String, reply_topic, self._on_reply, 100)
 
         # 耗时：audio_io 报「识别解码」和「文字到第一声」，大模型耗时在这里自己量
         self.asr_cost_ms = None          # 最近一次识别耗时（audio_io 发在 /asr_cost_ms）
@@ -283,6 +294,7 @@ class VoiceWebNode(Node):
 
         # 识别引擎是否真的能用了（思必驰要后台加载 ~100s）。
         # 用它压住就绪提示音：提示音一响用户就开口，引擎没好的话只能录到后半句。
+        self.create_subscription(String, '/voice/kws_hit', self.store.on_keyword, 10)
         self.asr_ready = None
         self.asr_ready_event = threading.Event()
         self.voice_ready = None      # 问候播完、麦克风打开 = 真能说话了
@@ -298,6 +310,12 @@ class VoiceWebNode(Node):
 
         # 扬声器音量：初值从 config.json 读，改了立刻发，另外每 3 秒重发一次
         # （audio_io 可能比页面后启动，重发保证它拿到的是用户设的值）
+        self.wake_required = None
+        self._config_write = threading.RLock()
+        self.wake_client = self.create_client(SetBool, '/voice/set_wake_required') if SetBool else None
+        self.create_subscription(Bool, '/voice/wake_required', self._wake_state,
+            QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL,
+                       reliability=ReliabilityPolicy.RELIABLE))
         self.config_path = str(self.get_parameter('config_path').value)
         self._vol_lock = threading.Lock()
         self.volume = self._load_volume()
@@ -459,7 +477,8 @@ class VoiceWebNode(Node):
             self.tts = t
         self._publish_tts()
         if changed:
-            self._save_tts(t)
+            with self._config_write:
+                self._save_tts(t)
             self.get_logger().info('声音设置 -> %s' % self._tts_line(t))
         return t
 
@@ -513,7 +532,8 @@ class VoiceWebNode(Node):
             self.end_silence_ms = ms
         self._publish_asr_config()
         if changed:
-            self._save_end_silence(ms)
+            with self._config_write:
+                self._save_end_silence(ms)
             self.get_logger().info('断句时间 -> %d ms（说完后静默这么久算一句话）' % ms)
         return self.end_silence_ms
 
@@ -532,6 +552,43 @@ class VoiceWebNode(Node):
     def _on_voice_ready(self, msg):
         self.voice_ready = bool(msg.data)
         self.voice_ready_event.set()
+
+    def _wake_state(self, msg):
+        self.wake_required = msg.data
+
+    def set_wake_required(self, value):
+        if not isinstance(value, bool):
+            return 400, {'error': '开关必须是布尔值'}
+        if not self.wake_client or not self.wake_client.wait_for_service(timeout_sec=0.5):
+            return 503, {'error': '音频服务尚未就绪'}
+        with self._config_write:
+            try:
+                done = threading.Event()
+                future = self.wake_client.call_async(SetBool.Request(data=value))
+                future.add_done_callback(lambda _: done.set())
+                if not done.wait(2):
+                    self.wake_client.remove_pending_request(future)
+                    return 504, {'error': '切换超时，请查看当前状态'}
+                reply = future.result()
+                if not reply.success:
+                    return 409, {'error': reply.message or '切换失败'}
+            except Exception as exc:
+                self.get_logger().error('切换唤醒模式失败: %s' % exc)
+                return 503, {'error': '音频服务暂不可用'}
+            self.wake_required = value
+            result = {'ok': True, 'continuous_wake_mode': value}
+            try:
+                with open(self.config_path, encoding='utf-8') as f:
+                    conf = json.load(f)
+                conf.setdefault('voice', {})['continuous_wake_mode'] = value
+                tmp = self.config_path + '.wake.tmp'
+                with open(tmp, 'w', encoding='utf-8') as f:
+                    json.dump(conf, f, ensure_ascii=False, indent=2)
+                os.replace(tmp, self.config_path)
+            except Exception as exc:
+                self.get_logger().error('唤醒配置保存失败: %s' % exc)
+                result['warning'] = '当前已生效，但未保存到设备'
+            return 200, result
 
     def interrupt_tts(self):
         """打断当前 TTS。audio_io 还没起来时返回 False，不抛。"""
@@ -610,7 +667,8 @@ class VoiceWebNode(Node):
             self.volume = value
         self._publish_volume()
         if changed:
-            self._save_volume(value)
+            with self._config_write:
+                self._save_volume(value)
             self.get_logger().info('扬声器音量 -> %d%%' % value)
         return self.volume
 
@@ -724,6 +782,7 @@ def make_handler(node):
                 self._send(200, node.page, 'text/html; charset=utf-8')
             elif path == '/api/state':
                 snap = node.store.snapshot()
+                snap['continuous_wake_mode'] = node.wake_required
                 snap['asr_ready'] = node.asr_ready       # 识别引擎加载完了没
                 snap['voice_ready'] = node.voice_ready   # 问候播完、麦克风打开=能说话了
                 self._send(200, json.dumps(snap, ensure_ascii=False))
@@ -773,6 +832,14 @@ def make_handler(node):
                 out = node.vad_payload()
                 out['ms'] = ms
                 self._send(200, json.dumps(out, ensure_ascii=False))
+            elif path == '/api/wake_mode':
+                try:
+                    length = int(self.headers.get('Content-Length') or 0)
+                    body = json.loads(self.rfile.read(length)) if 0 < length <= 512 else {}
+                except ValueError:
+                    body = {}
+                code, out = node.set_wake_required(body.get('enabled') if isinstance(body, dict) else None)
+                self._send(code, json.dumps(out, ensure_ascii=False))
             elif path == '/api/interrupt':
                 ok, msg = node.interrupt_tts()
                 self._send(200, json.dumps({'ok': ok, 'message': msg}, ensure_ascii=False))
