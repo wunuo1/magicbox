@@ -9,30 +9,36 @@ MagicBox 的第 6 个功能：点「视觉问答」卡片后，「效果展示�
 mipi_cam(shared_mem, 960x544) -> /hbmem_img
         └─ hobot_codec(jpeg)   -> /image(CompressedImage)
              └─ vlm_chat_server  --+-- 8092 端口的对话网页（相机预览 + 问答）
-                                   └-- 每次提问：起一个 hobot_llamacpp(feed_type=0) 进程
+                                   └-- 常驻 hobot_llamacpp(feed_type=1, pre_infer=1)
+                                        （启动失败时回退到每问一个 feed_type=0 进程）
 ```
 
 ## 对话是怎么实现的
 
-板子上这版 `hobot_llamacpp` 是「一进程一图一答」的 demo 程序：
+`hobot_llamacpp` 这版节点有两种喂图方式：
 
-- `feed_type=1`（订阅图像、可反复喂 prompt）那条通路对中文输出会逐 token 清洗，
-  汉字全变 `�`，没法用来做对话；
-- `feed_type=0`（本地图片 + 启动参数里的问题）中文正常，但图片和问题是启动时定死的。
+- 常驻：`feed_type=1`，订阅图像和问题两个话题，进程只加载一次。
+  - `pre_infer=1` 时，收到图片只做视觉编码，等 `/vlm_prompt` 再回答；
+  - `pre_infer=0` 时，收到图片会先用默认提示词自动答一次，不适合多轮问答，
+    会出现「这一问拿到的其实是上一问/默认问题的回答」。
+- 回退：`feed_type=0`，一进程一图一答，图片和问题在启动时固定。
 
-所以 `vlm_chat_server` 用「每问一次起一次进程」的办法做对话：
+`vlm_chat_server` 默认使用常驻引擎；引擎进程起不来、加载超时或运行中退出时，
+自动回退到 `feed_type=0` 的每问一进程路径。
 
 提问是**异步**的：`POST /ask` 立刻返回轮次 id，网页每 0.9 秒轮询 `/state`，
 `pending`（正在看图思考…N 秒）→ `done`/`error`，所以不用刷新页面。
 
 1. 网页 `POST /ask {"q": "问题"}` → `{"ok": true, "id": 7}`
 2. 服务取相机最新一帧，连问题一起存成一个 turn（图片留在内存里，`/shot/<id>.jpg` 可看图）
-3. 后台线程起 `run_hobot_llamacpp`（feed_type=0，`image`/`user_prompt` 传这一问），
-   包装脚本把逐 token 输出做增量 UTF-8 解码，并打印 `__VLM_DONE__` 表示这一轮结束
-4. 服务收集回答、杀掉进程、把 turn 标成 done，同时把「问/答」写进控制台日志
+3. 后台线程把这一帧发到引擎图像话题，留 0.2 s 让话题投递完成，再发 `/vlm_prompt`；
+   `run_hobot_llamacpp` 做增量 UTF-8 解码（一个汉字可能被拆成两次 write），
+   用 `__VLM_DONE__` 标记这一轮结束
+4. 服务收集回答、把 turn 标成 done，同时把「问/答」写进控制台日志
 5. 网页把这一轮的**图片 + 问题 + 回答（含用时）**显示在对话气泡里（内存保留最近 40 轮）
 
-代价是每轮都要重新加载模型：**模型加载 ~7 s + 生成 ~10~30 s**，一问约 15~40 秒。
+常驻引擎只在启动时加载一次模型；每问主要是视觉编码 + 生成，X5 上约 20~25 秒。
+回退路径每问都要重新加载模型，约 15~40 秒。
 
 ### 相机预览为什么用 MJPEG
 
@@ -75,7 +81,7 @@ mipi_cam(shared_mem, 960x544) -> /hbmem_img
 ### 多轮上下文（可选）
 
 `vlm_history_turns`（默认 0）> 0 时，会把最近 N 轮问答拼进 prompt 一起送进去。
-实测 500M 模型经常直接复述上一轮答案，所以默认关闭；需要上下文时可以打开：
+早期 500M 模型实测经常直接复述上一轮答案；当前 1B 模型仍建议按需开启：
 
 ```bash
 ros2 launch magicbox_vlm magicbox_vlm.launch.py vlm_history_turns:=2
@@ -139,7 +145,7 @@ InternVL 的启动日志和 SmolVLM 不一样（没有 `Inserting image embeddin
   2. 增量 UTF-8 解码：节点逐 token 打印，一个汉字可能被拆成两次 write，
      `ros2 launch` 按行解码会把半截汉字变成 `�`。
   3. 生成结束打印 `__VLM_DONE__`、丢弃节点重复打印的整段回答、去掉 `</s>` 等特殊 token。
-- 模型只有 500M，中文回答经常跑偏（把办公椅说成"树木"之类属正常），英文提问描述更准。
+- 当前模型为 InternVL3-1B；中文回答整体可用，但复杂指令和严格格式约束不一定完全遵守，属模型能力限制。
 - 启动参数：`vlm_port`、`vlm_history_turns`、`vlm_answer_timeout`、`vlm_system_prompt`、
   `vlm_image_width/height`、`vlm_video_device`、`vlm_model_type`、`vlm_vit_model`、
   `vlm_gguf_model`、`vlm_llm_threads`。控制器每次启动卡片时按 `config.json` 里的

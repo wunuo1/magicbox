@@ -710,7 +710,9 @@ class ChatServer(Node):
             '--ros-args',
             '-p', 'feed_type:=1',          # 订阅图像 + 问题，进程常驻
             '-p', 'is_shared_mem_sub:=0',
-            '-p', 'pre_infer:=0',
+            # pre_infer=1：收到图只做视觉编码并等 /vlm_prompt；为 0 时节点会先用
+            # 默认提示词自动回答，结果和下一问错位。
+            '-p', 'pre_infer:=1',
             '-p', 'model_type:=%d' % self.model_type,
             '-p', 'model_file_name:=%s' % self.vit,
             '-p', 'llm_model_name:=%s' % self.gguf,
@@ -754,17 +756,6 @@ class ChatServer(Node):
         self.engine_ready.set()
         print('[vlm] 模型已加载（%.1fs，常驻）' % (time.time() - t0), flush=True)
         self.maybe_ready()
-
-    @staticmethod
-    def proc_cpu(pid):
-        """进程累计 CPU jiffies（100Hz）"""
-        try:
-            with open('/proc/%d/stat' % pid) as fp:
-                st = fp.read()
-        except OSError:
-            return 0
-        f = st[st.rfind(')') + 2:].split()
-        return int(f[11]) + int(f[12])
 
     def stop_engine(self):
         proc = self.engine
@@ -849,18 +840,11 @@ class ChatServer(Node):
         msg.step = int(img.strides[0])
         msg.data = img.tobytes()
         self.img_pub.publish(msg)
-        # 等视觉编码（BPU）跑完：这段 CPU 几乎是 0（纯 NPU 算），
-        # 编码一结束 llama 立刻开始 prefill，CPU 会跳到 2~6 核。
-        # ai_msgs 那条“编码完成”的话题这版节点不发，所以用 CPU 起来当信号。
-        t_img = time.time()
-        while time.time() - t_img < 15.0:
-            if proc.poll() is not None:
-                break
-            before = self.proc_cpu(proc.pid)
-            time.sleep(0.12)
-            used = (self.proc_cpu(proc.pid) - before) / 100.0 / 0.12 * 100.0
-            if used > 120.0:
-                break
+        # 引擎按 feed_type=1 + pre_infer=1 启动：收到图只做视觉编码并等问题，
+        # 不会自己先用默认提示词回答。图像和问题走两个话题，留一点投递时间；
+        # 之前等“CPU 起来”再发问题会一直等到超时，还会把节点自动生成的回答
+        # 当成这一问的结果，导致回答与问题错位。
+        time.sleep(0.2)
         question = String()
         question.data = prompt
         self.txt_pub.publish(question)
