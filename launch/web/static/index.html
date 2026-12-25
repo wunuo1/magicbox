@@ -1585,7 +1585,20 @@ async function restartVlm() {
   return false;
 }
 
-$('#vlm-apply').onclick = () => { restartVlm().catch(e => toast(e.message, true)); };
+$('#vlm-apply').onclick = async () => {
+  const button = $('#vlm-apply');
+  button.disabled = true;
+  try {
+    const selected = document.querySelector('input[name=vlm-backend]:checked');
+    if (!selected) throw new Error('请先选择运行方式');
+    if (selected.value === 'cloud') await saveVlmCloudForm();
+    else await saveVlmBackend({backend: 'local'});
+    await restartVlm();
+  } catch (e) {
+    $('#vlm-apply-note').textContent = '❌ ' + e.message;
+    toast(e.message, true);
+  } finally { button.disabled = false; }
+};
 
 /* ---------------- 手势控制：舵机中位 ---------------- */
 async function loadGestureCfg() {
@@ -2863,20 +2876,25 @@ $('#vlm-preset-add').addEventListener('click', () => {
 });
 $('#vlm-cloud-save').addEventListener('click', async () => {
   try {
-    const patch = {backend: 'cloud',
-      base_url: $('#vlm-cloud-url').value.trim(),
-      model: $('#vlm-cloud-model').value.trim(),
-      max_tokens: parseInt($('#vlm-cloud-tokens').value, 10) || 4096};
-    const key = $('#vlm-cloud-key').value.trim();
-    if (key) patch.api_key = key;
-    const j = await saveVlmBackend(patch);
-    $('#vlm-cloud-key').value = '';
+    const j = await saveVlmCloudForm();
     $('#vlm-cloud-note').textContent = j.note || '已保存';
     toast('云端配置已保存');
     vlmCloudLoaded = false;
     loadVlmBackend();
   } catch (e) { toast(e.message, true); }
 });
+async function saveVlmCloudForm() {
+  const patch = {backend: 'cloud',
+    base_url: $('#vlm-cloud-url').value.trim(),
+    model: $('#vlm-cloud-model').value.trim(),
+    max_tokens: parseInt($('#vlm-cloud-tokens').value, 10) || 4096};
+  if (!patch.base_url || !patch.model) throw new Error('请填写云端接口地址和模型名');
+  const key = $('#vlm-cloud-key').value.trim();
+  if (key) patch.api_key = key;
+  const result = await saveVlmBackend(patch);
+  $('#vlm-cloud-key').value = '';
+  return result;
+}
 $('#vlm-cloud-test').addEventListener('click', async () => {
   const note = $('#vlm-cloud-note');
   note.textContent = '测试中…（最多 40 秒）';

@@ -55,135 +55,124 @@ GestureControlNode::GestureControlNode(): Node("GestureControlNode")
     RCLCPP_INFO(rclcpp::get_logger("GestureControlNode"), "---------------------");
 }
 
-GestureControlNode::~GestureControlNode(){
-    robotLegs_ptr_=nullptr;
+GestureControlNode::~GestureControlNode() {
+    stopping_.store(true);
+    if (gesture_control_thread_.joinable()) {
+        gesture_control_thread_.join();
+    }
+    if (gesture_ctrl_type_ == GestureCtrlType::Okay) {
+        robotLegs_ptr_->clearGestureLight();
+    }
+    robotLegs_ptr_->relaxLegs();
 }
 
-void GestureControlNode::gesture_control_loop()
-{
+void GestureControlNode::reset_gesture_locked() {
+    gesture_value_ = 0;
+    while (!gesture_value_queue.empty()) gesture_value_queue.pop();
+}
+
+void GestureControlNode::expire_locked(Clock::time_point now) {
+    if (now - last_frame_ >= std::chrono::milliseconds(500)) {
+        reset_gesture_locked();
+    }
+}
+
+void GestureControlNode::gesture_control_loop() {
     rclcpp::WallRate loop_rate(30);
-    while (rclcpp::ok())
-    {
-        gesture_ctrl_type_ = static_cast<GestureCtrlType>(gesture_value_);
-         switch(gesture_ctrl_type_) {
-            case GestureCtrlType::ThumbLeft:
-                robotLegs_ptr_->lowerRightLeg(50);
-                robotLegs_ptr_->liftLeftLeg(100);
-                // std::cout << "Legs relaxed.\n";
-                break;
-                
-            case GestureCtrlType::ThumbRight:
-                robotLegs_ptr_->lowerLeftLeg(50);
-                robotLegs_ptr_->liftRightLeg(100);
-                // std::cout << "Left leg shake.\n";
-                break;
-            
-            case GestureCtrlType::ThumbUp:
-            case GestureCtrlType::Awesome:
-                robotLegs_ptr_->shakeEars();
-                // std::cout << "Push-up action performed.\n";
-                break;
-
-            case GestureCtrlType::Okay:
-                robotLegs_ptr_->flashingLight(100);
-                // std::cout << "Standing straight.\n";
-                break;
-
-            case GestureCtrlType::Victory:
-                robotLegs_ptr_->standStraight();
-                // std::cout << "Standing straight.\n";
-                break;
-
-            case GestureCtrlType::None:
-                robotLegs_ptr_->relaxLegs();
-                break;
-
-            default:
-                robotLegs_ptr_->relaxLegs();
-                break;
-         }
-
+    while (!stopping_.load() && rclcpp::ok()) {
+        control_step();
         loop_rate.sleep();
     }
 }
 
-
-template<typename T>
-T find_most_frequent_in_queue(std::queue<T> q) 
-{
-    // 统计每个元素出现的频率
-    std::unordered_map<T, int> frequency_map;
-    
-    while (!q.empty()) {
-        frequency_map[q.front()]++;
-        q.pop();
+void GestureControlNode::control_step() {
+    GestureCtrlType next;
+    {
+        std::lock_guard<std::mutex> guard(gesture_mutex_);
+        expire_locked(Clock::now());
+        next = static_cast<GestureCtrlType>(gesture_value_);
     }
-
-    // 找到出现次数最多的元素
-    auto max_it = std::max_element(
-        frequency_map.begin(),
-        frequency_map.end(),
-        [](const auto& a, const auto& b) {
-            return a.second < b.second;
-        });
-
-    if (max_it == frequency_map.end()) {
-        throw std::runtime_error("Queue is empty");
+    // Do not hold the callback lock during blocking actuator sequences.
+    if (gesture_ctrl_type_ == GestureCtrlType::Okay && next != GestureCtrlType::Okay) {
+        robotLegs_ptr_->clearGestureLight();
     }
+    gesture_ctrl_type_ = next;
+    switch(gesture_ctrl_type_) {
+        case GestureCtrlType::ThumbLeft:
+            robotLegs_ptr_->lowerRightLeg(50);
+            robotLegs_ptr_->liftLeftLeg(100);
+            break;
 
-    return max_it->first;
+        case GestureCtrlType::ThumbRight:
+            robotLegs_ptr_->lowerLeftLeg(50);
+            robotLegs_ptr_->liftRightLeg(100);
+            break;
+
+        case GestureCtrlType::ThumbUp:
+        case GestureCtrlType::Awesome:
+            robotLegs_ptr_->shakeEars();
+            break;
+
+        case GestureCtrlType::Okay:
+            robotLegs_ptr_->flashingLight(100);
+            break;
+
+        case GestureCtrlType::Victory:
+            robotLegs_ptr_->standStraight();
+            break;
+
+        case GestureCtrlType::None:
+            robotLegs_ptr_->relaxLegs();
+            break;
+
+        default:
+            robotLegs_ptr_->relaxLegs();
+            break;
+    }
 }
 
-void GestureControlNode::SmartTopicCallback(const ai_msgs::msg::PerceptionTargets::ConstSharedPtr msg) 
-{
+void GestureControlNode::SmartTopicCallback(const ai_msgs::msg::PerceptionTargets::ConstSharedPtr msg) {
+    int current = 0;
+    bool has_gesture = false;
+    for (const auto& target : msg->targets) {
+        // Fusion may attach gestures to a person rather than a hand target.
+        for (const auto& attr : target.attributes) {
+            if (attr.type != "gesture") continue;
+            has_gesture = true;
+            // Compare before conversion so invalid/fractional IDs cannot trigger actions.
+            for (auto id : {GestureCtrlType::Okay, GestureCtrlType::ThumbLeft,
+                            GestureCtrlType::ThumbRight, GestureCtrlType::ThumbUp,
+                            GestureCtrlType::Victory, GestureCtrlType::Awesome}) {
+                if (attr.value == static_cast<int>(id)) {
+                    current = std::max(current, static_cast<int>(id));
+                }
+            }
+        }
+    }
 
-    RCLCPP_INFO(rclcpp::get_logger("GestureControlNode"), "----------------GestureControlNodeCallback---------------");
-    gesture_value_vector.clear(); // Clear the vector to store new gesture values
-    // Process the gesture value from the message
-   if (msg->targets.empty()) 
-   {
-        gesture_value_ = 0;
-        RCLCPP_WARN(rclcpp::get_logger("GestureControlNode"), "Empty targets in gesture message");
+    std::lock_guard<std::mutex> guard(gesture_mutex_);
+    const auto now = Clock::now();
+    // Also expire on receipt: a new frame can arrive during a blocking action.
+    expire_locked(now);
+    last_frame_ = now;
+    if (!has_gesture) {
+        reset_gesture_locked();
         return;
     }
-    
-    for (const auto& tar : msg->targets) 
-    {
-        for (const auto& attr : tar.attributes)
-        {
-            gesture_value_vector.push_back(attr.value);
+    gesture_value_queue.push(current);
+    if (gesture_value_queue.size() > queue_len_limit_) gesture_value_queue.pop();
+
+    // Keep the 25-frame mode; newest observation wins equal counts.
+    std::unordered_map<int, int> counts;
+    int best = 0;
+    auto frames = gesture_value_queue;
+    while (!frames.empty()) {
+        const int value = frames.front();
+        frames.pop();
+        const int count = ++counts[value];
+        if (count >= best) {
+            best = count;
+            gesture_value_ = value;
         }
-        
     }
-
-    // RCLCPP_INFO(rclcpp::get_logger("GestureControlNode"), "\r\nsize of vector:%d", gesture_value_vector.size());
-    for (auto it = gesture_value_vector.begin(); it != gesture_value_vector.end(); ++it) 
-    {
-        if( *it == static_cast<int>(GestureCtrlType::Okay) || 
-            *it == static_cast<int>(GestureCtrlType::ThumbLeft) || 
-            *it == static_cast<int>(GestureCtrlType::ThumbRight) || 
-            *it == static_cast<int>(GestureCtrlType::ThumbUp) || 
-            *it == static_cast<int>(GestureCtrlType::Victory) || 
-            *it == static_cast<int>(GestureCtrlType::Awesome) )
-        {
-
-        } else {
-            *it = static_cast<int>(GestureCtrlType::None); // Set to None if the value is not recognized
-        }        
-        // RCLCPP_INFO(rclcpp::get_logger("GestureControlNode"), " %d ", *it);    
-    }
-    int current_gesture_value_ = gesture_value_vector.empty() ? 0 : *std::max_element(gesture_value_vector.begin(), gesture_value_vector.end()); // Use the first value or 0 if empty
-
-    gesture_value_queue.push(current_gesture_value_);
-    if (gesture_value_queue.size() > queue_len_limit_) {
-        gesture_value_queue.pop();
-    }
-
-    gesture_value_ = find_most_frequent_in_queue(gesture_value_queue);
-
-    RCLCPP_INFO(rclcpp::get_logger("GestureControlNode"), "Gesture value received: %d", gesture_value_);
-
-
-
-   
 }

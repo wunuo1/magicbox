@@ -790,11 +790,104 @@ class Proc:
         except PermissionError:
             return True
 
+    @staticmethod
+    def _camera_segments(group):
+        # 只记录本次进程组拥有的池。订阅者会映射其它组的传输段，不能
+        # 仅凭 maps 清理；随机命名的段还必须找到本进程持有的同名 _el 锁。
+        import re
+        import stat
+        from pathlib import Path
+        segments = {}
+        for proc in Path('/proc').glob('[0-9]*'):
+            try:
+                pid = int(proc.name)
+                if os.getpgid(pid) != group:
+                    continue
+                locks = {}
+                for fd in (proc / 'fd').iterdir():
+                    try:
+                        name = os.readlink(fd)
+                        if re.fullmatch(r'/dev/shm/fastrtps_[0-9a-f]{16}_el', name):
+                            locks[name[:-3]] = fd.stat().st_ino
+                    except FileNotFoundError:
+                        continue
+                owner = (pid & 0xffff).to_bytes(2, 'little').hex('.')
+                for line in (proc / 'maps').read_text().splitlines():
+                    if '/dev/shm/fast' not in line:
+                        continue
+                    fields = line.split(None, 5)
+                    name = fields[5]
+                    lock_id = locks.get(name)
+                    if lock_id is None and not re.fullmatch(
+                            r'/dev/shm/fast_datasharing_01\.0f\.(?:[0-9a-f]{2}\.){2}'
+                            + re.escape(owner) + r'(?:\.[0-9a-f]{2}){6}_0\.0\.[0-9a-f]+\.[0-9a-f]+', name):
+                        continue
+                    path = Path(name)
+                    st = path.lstat()
+                    if (stat.S_ISREG(st.st_mode) and path.resolve() == path and st.st_ino == int(fields[4])
+                            and st.st_uid == os.geteuid() and st.st_nlink == 1):
+                        segments[path] = (st.st_dev, st.st_ino, lock_id)
+            except (OSError, ValueError, IndexError):
+                continue
+        return segments
+
+    @staticmethod
+    def _release_camera_segments(segments):
+        if not segments:
+            return
+        import stat
+        from pathlib import Path
+        try:
+            # 同一 ROS 域可能有其它应用。正在使用的池及其锁均保留。
+            used = set()
+            for proc in Path('/proc').glob('[0-9]*'):
+                try:
+                    for line in (proc / 'maps').read_text(errors='replace').splitlines():
+                        if '/dev/shm/fast' in line:
+                            used.add(line.split(None, 5)[5])
+                    for fd in (proc / 'fd').iterdir():
+                        try:
+                            name = os.readlink(fd)
+                            if name.startswith('/dev/shm/fast'):
+                                used.add(name)
+                        except FileNotFoundError:
+                            continue
+                except (FileNotFoundError, ProcessLookupError):
+                    continue
+
+            def unchanged(path, device, inode):
+                st = path.lstat()
+                return (stat.S_ISREG(st.st_mode) and st.st_nlink == 1 and st.st_uid == os.geteuid()
+                        and path.parent == Path('/dev/shm') and path.resolve() == path
+                        and (st.st_dev, st.st_ino) == (device, inode))
+
+            reclaimed = 0
+            for path, (device, inode, lock_id) in segments.items():
+                try:
+                    lock = Path(str(path) + '_el')
+                    if str(path) in used or str(lock) in used:
+                        continue
+                    if lock_id is not None and not unchanged(lock, device, lock_id):
+                        continue
+                    if unchanged(path, device, inode):
+                        path.unlink()
+                        reclaimed += 1
+                        if lock_id is not None and unchanged(lock, device, lock_id):
+                            lock.unlink()
+                except FileNotFoundError:
+                    continue
+            if reclaimed:
+                log.info('已回收本组退出后的 Fast DDS 池 %d 个', reclaimed)
+        except OSError as exc:
+            log.warning('跳过相机共享内存回收: %s', exc)
+
     def stop(self):
         if self.p is None:
             return
         self.exit_reported = True        # 主动停止：不要让 reaper 当成崩溃再拉起来
         pid = self.p.pid
+        segments = self._camera_segments(pid) if self.name in (
+            'yolo', 'game', 'vlm', 'stereo', 'gesture') else {}
         # 一定要按进程组清：ros2 launch 自己是组长，它的子节点（mipi_cam / dnn /
         # component_container_isolated …）在 launch 提前退出后会被 init 收养继续跑，
         # 占着 fastrtps 的共享内存端口（fastrtps_port7411 …），下一次启动就会
@@ -820,6 +913,7 @@ class Proc:
             except ProcessLookupError:
                 pass
         if not self._group_alive(pid):
+            self._release_camera_segments(segments)
             log.info("stop %-9s %.1fs", self.name, time.time() - t0)
             return
         try:
@@ -1360,6 +1454,10 @@ class Controller:
         wait_s = float(CFG["controller"]["voice_start_timeout"])
         t0 = time.time()
         ok, detail = self._wait_voice_ready(wait_s)
+        if ok and not self._voice_gate(True):
+            # 服务超时时请求可能已经送达，尽力关闸，不能把失败显示成就绪。
+            self._voice_gate(False)
+            ok, detail = False, "常驻语音开关启用失败，请检查音频服务后重试"
         if not ok:
             self.pending = None
             self.mode = "idle"
@@ -1368,7 +1466,6 @@ class Controller:
             log.error("voice 失败: %s", detail)
             return
         waited = time.time() - t0
-        self._voice_gate(True)                         # 开闸：允许识别结果上送 + TTS 播报
         self.active = list(self.voice_procs)           # 认领常驻组（切走时不会被杀）
         self.mode = name
         self.pending = None

@@ -284,10 +284,38 @@ void speech_engine::set_end_silence_ms(int ms) {
   fflush(stdout);
 }
 
+void speech_engine::hold_pending() {
+  std::lock_guard<std::mutex> lock(mutex);
+  pending_input_ = {};
+  pending_input_.swap(vad_in_queue);
+  pending_since_ms_ = SteadyMsNow();
+  flush_requested_.store(true);
+}
+
+long speech_engine::resume_pending(bool played) {
+  std::lock_guard<std::mutex> lock(mutex);
+  // 仅保留闭麦前就已采到的队列，播报期间的输入不得进入下一轮。
+  vad_in_queue = {};
+  const long gap = SteadyMsNow() - pending_since_ms_;
+  if (gap > 6000) pending_input_ = {};
+  pending_input_.swap(vad_in_queue);
+  flush_requested_.store(true);
+  if (vad_in_queue.empty()) return 0;
+  // 真正发过声时在边界插入静音，防止把两次开麦的语音拼起来。
+  if (played) {
+    auto silence = std::make_shared<std::vector<double>>(640, 0.0);
+    for (int ms = 0; ms < end_silence_ms_.load() + 200 &&
+         vad_in_queue.size() < kMaxVadQueueSize; ms += 40) vad_in_queue.push(silence);
+  }
+  cv.notify_one();
+  return static_cast<long>(vad_in_queue.size() * 40);
+}
+
 void speech_engine::flush() {
   {
     // 队列有锁，可以在任何线程清
     std::lock_guard<std::mutex> lock(mutex);
+    pending_input_ = {};
     while (!vad_in_queue.empty()) vad_in_queue.pop();
   }
   // 其余状态交给处理线程（见 process()）：别的线程直接改 vad_data_ptr /
@@ -451,21 +479,24 @@ void speech_engine::handle_audio_chunk(std::shared_ptr<std::vector<double>> &dat
   // 所以：攒够 kMinAsrMs 才 Begin；不够的句子走 run_asr（整句识别）或直接丢。
   static const long kMinAsrMs = [] {
     const char *v = getenv("MB_ASR_MIN_SEGMENT_MS");
-    long ms = v ? atol(v) : 500;
+    long ms = v ? atol(v) : 700;
     return ms < 200 ? 200 : (ms > 3000 ? 3000 : ms);
   }();
 
   if (triggered) {
     if (speech_prob < params.neg_threshold) {
       vad_stop = std::chrono::system_clock::now();
-      auto interval = std::chrono::duration_cast<std::chrono::milliseconds>(vad_stop - vad_pre).count();
-      auto interval2 = std::chrono::duration_cast<std::chrono::milliseconds>(vad_stop - vad_start).count();
+      // Queued frames and accelerated WAVs do not advance at wall-clock speed.
+      const auto quiet = vad_mute.size() + data->size();
+      const long interval = static_cast<long>(quiet * 1000 / sample_rate);
+      const long interval2 = interval + static_cast<long>(
+          (vad_data_ptr ? vad_data_ptr->size() : 0) * 1000 / sample_rate);
       if (interval >= end_silence_ms_.load()) {
         if ((interval2 > params.min_speech_duration_ms) && (vad_data_ptr)) {
           if (stream_open) {
             stream_finish(vad_data_ptr);
           } else {
-            run_asr(vad_data_ptr);
+            run_asr(vad_data_ptr, catchup_segment_);
           }
         } else {
           if (stream_open && speech_agent_asr_ != nullptr) {
@@ -493,7 +524,7 @@ void speech_engine::handle_audio_chunk(std::shared_ptr<std::vector<double>> &dat
       }
       vad_data_ptr->insert(vad_data_ptr->end(), data->begin(), data->end());
       // 流式：这一段新音频立刻喂给引擎（它在工作线程里边收边解）
-      if (speech_agent_asr_ != nullptr && speech_agent_asr_->ready()) {
+      if (!catchup_segment_ && speech_agent_asr_ != nullptr && speech_agent_asr_->ready()) {
         if (!stream_open) {
           // 还没够长就继续攒，不急着开会话（避免畸形短句进 SDK）
           const long buf_ms =
@@ -517,12 +548,12 @@ void speech_engine::handle_audio_chunk(std::shared_ptr<std::vector<double>> &dat
         }
       }
       vad_pre = std::chrono::system_clock::now();
-      auto interval2 = std::chrono::duration_cast<std::chrono::milliseconds>(vad_pre - vad_send).count();
+      const long interval2 = static_cast<long>(vad_data_ptr->size() * 1000 / sample_rate);
       if (interval2 >= params.max_speech_duration_ms) {
         if (stream_open) {
           stream_finish(vad_data_ptr);
         } else {
-          run_asr(vad_data_ptr);
+          run_asr(vad_data_ptr, catchup_segment_);
         }
         stream_open = false;
         vad_data_ptr = nullptr;
@@ -532,6 +563,12 @@ void speech_engine::handle_audio_chunk(std::shared_ptr<std::vector<double>> &dat
   } else if (speech_prob >= params.threshold) {
     vad_pre = vad_send = vad_start = std::chrono::system_clock::now();
     triggered = 1;
+    // SDK 按实时速率喂入。积压超过 3 秒时，用已加载的内置引擎整句追帧。
+    {
+      std::lock_guard<std::mutex> lk(mutex);
+      catchup_segment_ = vad_in_queue.size() * data->size() > 3u * sample_rate;
+    }
+    if (catchup_segment_) fprintf(stderr, "[asr] backlog -> SenseVoice\n");
     // 记下这一刻 asr_worker 的崩溃计数：收尾时如果变了，说明这句话是被
     // bad_alloc 打断的，不是用户没说话。
     seg_crash_base_ = speech_agent_asr_ ? speech_agent_asr_->crash_count() : 0;
@@ -554,7 +591,7 @@ void speech_engine::handle_audio_chunk(std::shared_ptr<std::vector<double>> &dat
     // 开口先攒，够 kMinAsrMs 再 Begin。以前这里立刻开会话，300ms 预录 +
     // 一帧就进 SDK；短句 finish 不给 final，是 NOFINAL / bad_alloc 的温床。
     // 不够长的句子在静音断句时走 run_asr（整句识别），不进流式会话。
-    if (speech_agent_asr_ != nullptr && speech_agent_asr_->ready()) {
+    if (!catchup_segment_ && speech_agent_asr_ != nullptr && speech_agent_asr_->ready()) {
       const long buf_ms =
           static_cast<long>(vad_data_ptr->size() * 1000 / sample_rate);
       if (buf_ms >= kMinAsrMs) {
@@ -615,6 +652,13 @@ void speech_engine::run_asr(std::shared_ptr<std::vector<double>> data, bool buil
   std::string text;
   bool use_builtin = false;
 
+  // A clipped segment can be much shorter after trimming the pre-roll.
+  // Do not send it back to the same SDK via the non-streaming path.
+  if (data->size() * 1000 < static_cast<size_t>(sample_rate) * 200) {
+    if (vad_discard_cb_) vad_discard_cb_();
+    return;
+  }
+  if (data->size() * 1000 < static_cast<size_t>(sample_rate) * 700) builtin_only = true;
   if (!builtin_only && speech_agent_asr_ != nullptr && speech_agent_asr_->ready()) {
     // 思必驰引擎：一次喂一整句，finish 阻塞到解码完
     const int crash_base = speech_agent_asr_->crash_count();

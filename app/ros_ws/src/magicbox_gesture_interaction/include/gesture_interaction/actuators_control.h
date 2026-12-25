@@ -56,6 +56,7 @@ class ActuatorsControl
         
         // 灯光控制
         void flashingLight(int speed = 100);
+        void clearGestureLight() { lamp_.clear(); }
 
         // 舵机控制接口
         void servoControl(int index, float duty);

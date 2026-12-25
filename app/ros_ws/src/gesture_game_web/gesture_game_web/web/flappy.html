@@ -80,6 +80,7 @@ function reset() {
   bird = { x: 92, y: 110, vy: 0, size: 12 };
   pipes = [];
   score = 0;
+  scoreEl.textContent = String(score);
   frame = 0;
   gameOver = false;
 }

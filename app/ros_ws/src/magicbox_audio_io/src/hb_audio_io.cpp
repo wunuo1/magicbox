@@ -405,6 +405,7 @@ int HBAudioIo::Init() {
       [this](const std::shared_ptr<std_srvs::srv::SetBool::Request> req,
              std::shared_ptr<std_srvs::srv::SetBool::Response> res) {
         voice_disabled_.store(!req->data);
+        if (!req->data) speech_engine::Instance()->flush();
         RCLCPP_WARN(rclcpp::get_logger("audio_io"), "voice_enable -> %s",
                     req->data ? "on" : "off");
         res->success = true;
@@ -967,7 +968,7 @@ void HBAudioIo::SetThinkLamp(bool on) {
 #endif
 }
 
-void HBAudioIo::MuteForThink() {
+void HBAudioIo::MuteForThink(bool keep_pending) {
   bool was_open = false;
   {
     std::unique_lock<std::mutex> micphone_lock(micphone_mtx_);
@@ -981,7 +982,8 @@ void HBAudioIo::MuteForThink() {
     RCLCPP_WARN(rclcpp::get_logger("audio_io"),
                 "麦克风静音（等大模型/播报中）");
   }
-  speech_engine::Instance()->flush();
+  if (keep_pending) speech_engine::Instance()->hold_pending();
+  else speech_engine::Instance()->flush();
   speech_agent_asr_.Reset();
   mic_open_ms_.store(0);
 }
@@ -1125,7 +1127,7 @@ void HBAudioIo::PubASRDataFunc(std::string cmd_word) {
     lamp_idle();
     return;
   }
-  MuteForThink();
+  MuteForThink(!continuous_wake_mode_.load());
   accept_tts_.store(true);
   SetThinkLamp(true);
   RCLCPP_WARN(get_logger(), "recv cmd word:%s", cmd_word.c_str());
@@ -1357,12 +1359,10 @@ void HBAudioIo::SetSpeakerVolume(int percent) {
 // 扬声器余音+房间混响会被麦克风收进来，否则机器人会"听到自己说的话"。
 void HBAudioIo::FinishPlayback() {
   alsa_.reset();  // 只释放本轮播放句柄，采集流始终运行
-  interrupt_play_.store(false);
-  playing_.store(false);
-  std::this_thread::sleep_for(std::chrono::milliseconds(kPostPlaybackSilenceMs));
-  // 丢弃静音期间积压/残留的音频，并复位 VAD，避免残音被当成语音
-  speech_engine::Instance()->flush();
-  {
+  const bool cancelled = interrupt_play_.exchange(false);
+  const bool played = playing_.exchange(false);
+  if (played) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(kPostPlaybackSilenceMs));
     auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::system_clock::now().time_since_epoch()).count();
     last_playback_end_ms_ = now_ms;
@@ -1373,7 +1373,15 @@ void HBAudioIo::FinishPlayback() {
     was_muted = micphone_stop_;
   }
   speech_agent_asr_.Reset();
+  // 不恢复被打断、已休眠、已切模式或要求单独唤醒的上一轮输入。
+  long held_ms = 0;
+  if (cancelled || voice_disabled_ || !publish_ || continuous_wake_mode_) {
+    speech_engine::Instance()->flush();
+  } else {
+    held_ms = speech_engine::Instance()->resume_pending(played);
+  }
   OpenMic();
+  if (held_ms) mic_open_ms_.fetch_sub(held_ms);
   if (was_muted) {
     RCLCPP_WARN(rclcpp::get_logger("audio_io"), "麦克风已恢复采集（可以说话）");
     // 问候/回答播完、麦克风重新打开 = 用户现在真的能说话了，

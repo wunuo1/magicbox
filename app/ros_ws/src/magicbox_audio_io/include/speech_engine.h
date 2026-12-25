@@ -134,6 +134,9 @@ class speech_engine {
   void send_data(std::shared_ptr<std::vector<double>> data);
   // 丢弃已排队音频并复位 VAD 状态（解除静音后用，避免把播放残音当成人说话）
   void flush();
+  // Only frames already captured before the reply gate may cross a turn.
+  void hold_pending();
+  long resume_pending(bool played);
   // 只在处理线程里调用：把 VAD/分段状态清零
   void reset_stream_state();
   void process(void);
@@ -164,6 +167,7 @@ class speech_engine {
   std::atomic<int> end_silence_ms_{250};
   // 当前这句是不是已经开了流式会话（思必驰引擎可用时才会开）
   bool stream_open = false;
+  bool catchup_segment_ = false;  // 下一句开始时决定，句中不换引擎
   // flush() 只置这个标志，真正的状态清理在处理线程里做（见 process()）：
   // 从别的线程直接改 vad_data_ptr / pre_roll 会和 handle_audio_chunk 抢
   // 同一个 shared_ptr，实测会把堆搞坏——表现就是随机 std::bad_alloc / SIGSEGV。
@@ -180,15 +184,14 @@ class speech_engine {
 
   std::atomic<bool> stop_flag{false};
   // 采集线程 -> 工作线程的音频队列（有界，满了丢最旧，保证采集永不阻塞）。
-  // 上限**故意很小**：这是实时语音，积压超过 ~2s 的音频对"用户现在说的这句话"
-  // 已经没有价值，只会让延迟滚雪球（旧上限 600 帧 ≈ 24s，实测掉到过这种状态：
-  // VAD 判的一直是 20 多秒前的音频，每句结果都被"过期音频"拦掉，
-  // 表现就是彻底没反应、也不报错）。48 帧 ≈ 2s（40ms/帧）。
-  static constexpr size_t kMaxVadQueueSize = 48;
+  // Allow a second utterance during SDK finalization, not an unlimited backlog.
+  static constexpr size_t kMaxVadQueueSize = 320;
   // 积压超过这个帧数且当前没在收句时，处理线程直接丢弃旧音频追到实时（见
   // handle_audio_chunk）：宁可少听半秒，也不能让延迟无限累积。
-  static constexpr size_t kMaxLagChunks = 24;   // ≈1s
+  static constexpr size_t kMaxLagChunks = 300;  // 12s @ 40ms
   std::queue<std::shared_ptr<std::vector<double>>> vad_in_queue;
+  decltype(vad_in_queue) pending_input_;
+  long pending_since_ms_ = 0;
   std::atomic<uint64_t> vad_drop_count{0};
   // VAD 心跳：「说了没反应、也不报错」的现场取证。只在处理线程里读写，
   // 每 2s 打一行 fps/队列积压/丢帧/语音概率峰值/多久没建过会话。

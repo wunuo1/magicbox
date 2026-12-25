@@ -3,6 +3,10 @@
 
 #include <string>
 #include <queue>
+#include <atomic>
+#include <chrono>
+#include <mutex>
+#include <thread>
 #include "rclcpp/rclcpp.hpp"
 
 
@@ -35,10 +39,16 @@ class GestureControlNode : public rclcpp::Node
 
     private:
        
+        using Clock = std::chrono::steady_clock;
+        std::atomic<bool> stopping_{false};
+        std::mutex gesture_mutex_;
+        Clock::time_point last_frame_{};
+        void reset_gesture_locked();
+        void expire_locked(Clock::time_point now);
+        void control_step();
         int gesture_value_ = 0;
         size_t queue_len_limit_ = 25;
         bool need_exchange_ = true;
-        std::vector<int> gesture_value_vector;
         std::queue<int> gesture_value_queue;
         GestureCtrlType gesture_ctrl_type_ = GestureCtrlType::None;
         // std::string ai_msg_sub_topic_name_ = "/hobot_hand_gesture_detection";

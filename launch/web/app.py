@@ -99,8 +99,10 @@ def vlm_state():
     """模型清单 + 已下载状态 + 下载进度 + 当前选中项。"""
     conf = mbconfig.load()
     sel = (conf.get("vlm") or {}).get("model") or vlmm.DEFAULT_ID
-    if vlmm.get(sel) is None:
-        sel = vlmm.DEFAULT_ID
+    sel_model = vlmm.get(sel)
+    if sel_model is None:
+        sel_model = vlmm.get(vlmm.DEFAULT_ID)
+    sel = sel_model["id"] if sel_model else vlmm.DEFAULT_ID
     out = []
     ion = vlmm.ion_total_mb()
     with _VLM_LOCK:
@@ -139,16 +141,22 @@ def _vlm_worker(model):
                                      "file": os.path.basename(dest)})
             req = urllib.request.Request(url, headers={"User-Agent": "MagicBox/1.0"})
             with urllib.request.urlopen(req, timeout=60) as resp:
-                total += int(resp.headers.get("Content-Length") or 0)
+                expected = int(resp.headers.get("Content-Length") or 0)
+                total += expected
+                written = 0
                 with open(part, "wb") as fp:
                     while True:
                         chunk = resp.read(1 << 20)
                         if not chunk:
                             break
                         fp.write(chunk)
+                        written += len(chunk)
                         done += len(chunk)
                         with _VLM_LOCK:
                             _VLM_DL[mid].update({"done": done, "total": total})
+            if expected and written != expected:
+                raise RuntimeError("下载中断：%s 只收到 %d/%d 字节" % (
+                    os.path.basename(dest), written, expected))
             os.replace(part, dest)
         with _VLM_LOCK:
             _VLM_DL[mid].update({"state": "done", "done": done, "total": total})
@@ -269,9 +277,9 @@ def vlm_prefs_save(payload):
             raw = raw.splitlines()
         clean = []
         for line in (raw or []):
-            text = str(line).strip()
+            text = str(line).strip()[:200]
             if text and text not in clean:
-                clean.append(text[:200])
+                clean.append(text)
         vlm["presets"] = clean[:8]
     if "system_prompt" in payload:
         vlm["system_prompt"] = str(payload.get("system_prompt") or "").strip()[:600]
@@ -355,6 +363,7 @@ SA_TTS_VOICES = (
     ("x3_xiaoyuan", "小媛", "zh"),
     ("x3_lingfeichen_assist", "凌飞尘（助手）", "zh"),
 )
+SA_TTS_VOICE_IDS = {v[0] for v in SA_TTS_VOICES}
 
 
 def _tts_sdk_root():
@@ -522,6 +531,8 @@ def voice_tts_save(payload):
     changed = bool(engine and engine != old_engine)
     name = (payload.get("voice") or "").strip()
     if name:
+        if name not in SA_TTS_VOICE_IDS:
+            return 400, {"ok": False, "error": "不支持的音色：%s" % name}
         if name != (voice.get("tts_voice") or ""):
             changed = True
         voice["tts_voice"] = name
@@ -558,6 +569,10 @@ def voice_backend_get():
     cloud = voice.get("cloud") or {}
     models = _voice_local_models(voice)
     cur = os.path.basename(str(voice.get("llm_model") or ""))
+    try:
+        history_turns = int(voice.get("history_turns", 3))
+    except (TypeError, ValueError):
+        history_turns = 3
     return {"ok": True,
             "backend": (voice.get("backend") or "local"),
             "cloud": {"base_url": cloud.get("base_url") or "",
@@ -566,7 +581,7 @@ def voice_backend_get():
                       "max_tokens": int(cloud.get("max_tokens") or 1024),
                       "has_key": bool((cloud.get("api_key") or "").strip())},
             "system_prompt": voice.get("system_prompt") or "",
-            "history_turns": int(voice.get("history_turns") or 3),
+            "history_turns": history_turns,
             "greeting": voice.get("cute_words") or "",
             "continuous_wake_mode": bool(voice.get("continuous_wake_mode", False)),
             "local_model": ("config/" + cur) if cur else "",
@@ -688,14 +703,18 @@ def _cloud_chat(cloud, messages, max_tokens):
     choices = data.get("choices") or []
     if not choices:
         raise RuntimeError("云端返回里没有 choices：%s" % str(data)[:200])
-    msg = choices[0].get("message") or {}
+    choice = choices[0]
+    msg = choice.get("message") or {}
     content = msg.get("content")
     if isinstance(content, list):
         content = "".join(p.get("text", "") for p in content if isinstance(p, dict))
     content = (content or "").strip()
     if not content and msg.get("reasoning_content"):
         return "连通（该模型是推理型，返回的是思考内容）"
-    return content or "连通（返回空内容）"
+    if not content:
+        finish = choice.get("finish_reason") or "空"
+        raise RuntimeError("云端返回空内容（finish_reason=%s），请检查模型或参数" % finish)
+    return content
 
 
 def voice_copy_vlm():

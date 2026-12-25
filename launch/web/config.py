@@ -245,8 +245,30 @@ def apply_patch(cfg, patch):
     return new
 
 
+def _public_values(cfg):
+    """只暴露 SCHEMA 中网页表单需要的字段，避免把云端 Key 等配置下发给浏览器。"""
+    out = {}
+    for field in SCHEMA:
+        parts = field["path"].split(".")
+        cur = cfg
+        for part in parts:
+            if not isinstance(cur, dict) or part not in cur:
+                cur = None
+                break
+            cur = cur[part]
+        if cur is None:
+            continue
+        dst = out
+        for part in parts[:-1]:
+            if not isinstance(dst.get(part), dict):
+                dst[part] = {}
+            dst = dst[part]
+        dst[parts[-1]] = cur
+    return out
+
+
 def public():
-    return {"schema": SCHEMA, "values": load(), "path": PATH}
+    return {"schema": SCHEMA, "values": _public_values(load()), "path": PATH}
 
 
 def normalize_bindings(items):

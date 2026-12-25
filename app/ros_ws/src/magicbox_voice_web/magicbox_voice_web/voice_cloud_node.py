@@ -209,9 +209,11 @@ class VoiceCloudNode(Node):
             raise RuntimeError('云端接口地址没填（配置 → 功能配置 → 语音对话）')
 
         messages = [{'role': 'system', 'content': cfg['system_prompt']}]
-        for q, a in self.history[-cfg['history_turns']:]:
-            messages.append({'role': 'user', 'content': q})
-            messages.append({'role': 'assistant', 'content': a})
+        turns = cfg.get('history_turns') or 0
+        if turns > 0:
+            for q, a in self.history[-turns:]:
+                messages.append({'role': 'user', 'content': q})
+                messages.append({'role': 'assistant', 'content': a})
         messages.append({'role': 'user', 'content': question})
 
         print('[voice-cloud] 提问: %s' % question, flush=True)

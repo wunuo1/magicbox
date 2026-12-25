@@ -23,14 +23,17 @@
 # 云端推理：
 #   config.json 里 vlm.backend=cloud 时，把这一帧 base64 塞进 OpenAI 兼容的
 #   /chat/completions 请求（OpenAI、DeepSeek、通义、Ollama、vLLM 都行）。
-#   每次提问都重新读配置，所以网页「配置」页切本地/云端不用重开卡片。
+#   每次提问重读云端参数；切换后端需重启卡片。
 
 import atexit
 import base64
 import codecs
 import json
+from http.client import IncompleteRead
 import os
 import signal
+import select
+import re
 import subprocess
 import threading
 import time
@@ -544,6 +547,7 @@ class ChatServer(Node):
         # 启动时把模型加载一次，之后每次提问只发「一帧图 + 一句问」，不再重新加载。
         # 引擎起来（订阅出现）之前，卡片不算启动完成。
         self.engine = None
+        self.engine_fallback = False
         self.engine_ready = threading.Event()
         self.engine_lock = threading.Lock()
         self.engine_cond = threading.Condition(self.engine_lock)
@@ -592,7 +596,7 @@ class ChatServer(Node):
         return {
             'backend': (vlm.get('backend') or 'local').lower(),
             'cloud': vlm.get('cloud') or {},
-            'presets': presets or list(DEFAULT_PRESETS),
+            'presets': presets if 'presets' in vlm else list(DEFAULT_PRESETS),
             # 配置里改了人设就用配置的，没配就用启动参数里的默认值
             'system_prompt': (vlm.get('system_prompt') or self.system_prompt),
         }
@@ -651,6 +655,8 @@ class ChatServer(Node):
             frame = self.frame
             if not frame:
                 return None, '还没收到相机画面'
+            if self.backend == 'local' and not self.ready_sent:
+                return None, '模型还在加载中'
             self.busy = True
             self.seq += 1
             turn = {'id': self.seq, 'q': question, 'a': '', 'status': 'pending',
@@ -725,25 +731,32 @@ class ChatServer(Node):
             '--log-level', 'warn',
         ]
 
+    def use_single_shot(self):
+        # 回退仍需等待首帧，但不能再等已经退出的常驻引擎。
+        self.stop_engine()
+        self.engine_fallback = True
+        self.maybe_ready()
+
     def start_engine(self):
         """拉起常驻引擎；模型加载完（它开始订阅问题话题）之后才算就绪。"""
         if not (self.vit and self.gguf):
             return
         try:
-            # 不脱离进程组：控制器停卡片时整组一起收走，不留孤儿
+            # 独立进程组，超时和退出时连同包装脚本的子进程一起回收。
             proc = subprocess.Popen(self.engine_cmd(), stdout=subprocess.PIPE,
-                                    stderr=subprocess.STDOUT, env=dict(os.environ))
+                                    stderr=subprocess.STDOUT, env=dict(os.environ),
+                                    start_new_session=True)
         except OSError as exc:
             print('[vlm] 常驻引擎启动失败: %s' % exc, flush=True)
-            return
+            return self.use_single_shot()
         self.engine = proc
         atexit.register(self.stop_engine)
         threading.Thread(target=self.engine_pump, args=(proc,), daemon=True).start()
         t0 = time.time()
-        while time.time() - t0 < 180:
+        while time.time() - t0 < 45:  # 给控制器 60s 启动期限预留清理时间
             if proc.poll() is not None:
                 print('[vlm] 常驻引擎退出，回退到每问起进程', flush=True)
-                return
+                return self.use_single_shot()
             try:
                 if self.count_subscribers(ENGINE_TXT) > 0:
                     break
@@ -752,24 +765,27 @@ class ChatServer(Node):
             time.sleep(0.4)
         else:
             print('[vlm] 常驻引擎加载超时，回退到每问起进程', flush=True)
-            return
+            return self.use_single_shot()
         self.engine_ready.set()
         print('[vlm] 模型已加载（%.1fs，常驻）' % (time.time() - t0), flush=True)
         self.maybe_ready()
 
     def stop_engine(self):
+        self.engine_ready.clear()
         proc = self.engine
         if proc is None or proc.poll() is not None:
             return
         try:
-            proc.terminate()
-            proc.wait(timeout=4)
+            os.killpg(proc.pid, signal.SIGTERM)
+            proc.wait(timeout=3)
         except (OSError, subprocess.TimeoutExpired):
-            try:
-                proc.kill()
-            except OSError:
-                pass
-        self.engine_ready.clear()
+            pass
+        # 包装脚本可能先退出，但管道中的模型进程仍占用 BPU。
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        proc.wait(timeout=2)
 
     def engine_pump(self, proc):
         """把引擎 stdout 里的回答文字按行收进本轮缓冲（字节级解码，中文不会碎）。"""
@@ -855,8 +871,12 @@ class ChatServer(Node):
             lines = list(self.round_lines)
             done = self.round_done
         time.sleep(0.3)                            # 让管道里剩下的字先落下来
-        if proc.poll() is not None:
-            self.engine_ready.clear()
+        if not done or proc.poll() is not None:
+            self.use_single_shot()
+            if not done:
+                return '', '常驻推理超时，下一问使用单次推理'
+            if not lines:
+                return None
         answer = '\n'.join(lines).strip()
         if answer:
             return answer, None
@@ -869,14 +889,46 @@ class ChatServer(Node):
                 return
             if self.frame is None:
                 return
-            if self.backend == 'local' and not self.engine_ready.is_set():
+            if self.backend == 'local' and not (self.engine_ready.is_set() or self.engine_fallback):
                 return
             self.ready_sent = True
         print('[vlm] 对话服务已就绪', flush=True)
         self.get_logger().info('对话服务已就绪')
 
     # ---------- 本地推理 ----------
+    @staticmethod
+    def uniform_colour(frame, prompt):
+        """仅为整幅近单色图的中文颜色问句测色；物体、混色、附加指令交给模型。"""
+        if not frame or not re.fullmatch(
+                r'\s*(?:请问[，, ]*)?(?:(?:这[张幅个]?)?(?:纯色)?(?:图像|图片|画面|照片|图))?'
+                r'(?:的主色调|的颜色|主要)?是?(?:什么|哪种|啥)(?:颜色|色)[？?。！!，, ]*'
+                r'(?:只(?:回复|回答|说|输出)颜色[。！!]?)?\s*', prompt):
+            return None
+        image = cv2.imdecode(np.frombuffer(frame, np.uint8), cv2.IMREAD_COLOR)
+        if image is None:
+            return None
+        pixels = image.reshape(-1, 3)
+        # 任意通道跨度过大都不判为纯色，避免漏掉小物体或文字。
+        if np.ptp(pixels, axis=0).max() > 12:
+            return None
+        mean = np.rint(pixels.mean(axis=0)).astype(np.uint8).reshape(1, 1, 3)
+        hue, sat, val = map(int, cv2.cvtColor(mean, cv2.COLOR_BGR2HSV)[0, 0])
+        if val <= 15:
+            return '黑色'
+        if sat <= 12:
+            return '白色' if val >= 242 else '灰色'
+        if sat < 130 or val < 125:
+            return None  # 浅色、暗色不强猜
+        for upper, colour in ((8, '红'), (22, '橙'), (36, '黄'), (80, '绿'),
+                              (100, '青'), (130, '蓝'), (145, '紫'), (170, '品红'), (180, '红')):
+            if hue < upper:
+                return colour + '色'
+
     def run_local(self, frame, prompt):
+        measured = self.uniform_colour(frame, prompt)
+        if measured:
+            print('[vlm] 纯色画面像素测色: ' + measured, flush=True)
+            return measured, None
         tmp = SHOT + '.part'
         with open(tmp, 'wb') as f:
             f.write(frame)
@@ -914,6 +966,9 @@ class ChatServer(Node):
         buf = ''
         try:
             while True:
+                remaining = max(0, deadline - time.time())
+                if not select.select([proc.stdout], [], [], remaining)[0]:
+                    return '', '单次推理超时'
                 chunk = proc.stdout.read1(4096)
                 if not chunk:
                     break
@@ -1029,6 +1084,10 @@ class ChatServer(Node):
         except urllib.error.HTTPError as exc:
             body = exc.read().decode('utf-8', 'replace')[:200]
             raise RuntimeError('云端返回 HTTP %s：%s' % (exc.code, body))
+        except TimeoutError:
+            raise RuntimeError('云端响应超时，请稍后重试')
+        except (IncompleteRead, ConnectionError):
+            raise RuntimeError('云端连接中断，未收到完整回答，请重试')
         except urllib.error.URLError as exc:
             raise RuntimeError('连不上云端接口：%s' % exc.reason)
         except ValueError:
@@ -1054,7 +1113,7 @@ class ChatServer(Node):
             return res['content']
         if res.get('reasoning'):
             return '连通（该模型是推理型，返回的是思考内容）'
-        return '连通（返回空内容，finish_reason=%s）' % (res.get('finish') or '空')
+        raise RuntimeError('云端返回空内容，请检查模型和回答长度')
 
     # ---------- 状态 ----------
     def state(self):
@@ -1063,7 +1122,7 @@ class ChatServer(Node):
                       'error': t['error'], 'ts': t['ts'], 'cost': t['cost'],
                       'note': t.get('note') or '',
                       'has_img': bool(t.get('img'))} for t in self.turns]
-            ready = self.frame is not None
+            ready = self.frame is not None and self.ready_sent
             busy = self.busy
         cfg = self.load_config()
         return {'ready': ready, 'busy': busy, 'turns': turns,
@@ -1185,8 +1244,10 @@ def main():
     except KeyboardInterrupt:
         pass
     finally:
+        node.stop_engine()
         node.destroy_node()
-        rclpy.shutdown()
+        if rclpy.ok():
+            rclpy.shutdown()
 
 
 if __name__ == '__main__':

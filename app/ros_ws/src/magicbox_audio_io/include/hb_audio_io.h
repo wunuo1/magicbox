@@ -103,7 +103,7 @@ class HBAudioIo : public rclcpp::Node {
   void CheckLLMNodeExistence();
   void PubASRDataFunc(std::string cmd_word);
   // 进入"思考"：静音 + 清掉采集链路上残留的音频/分段结果
-  void MuteForThink();
+  void MuteForThink(bool keep_pending = false);
   // 灯的统一入口：true=思考灯（VAD 一开口就点），false=常亮待机。
   // 只在状态真的变了时才写 SPI + 打日志，避免每句话刷屏。
   void SetThinkLamp(bool on);

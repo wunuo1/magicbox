@@ -530,17 +530,13 @@ void SpeechAgentAsrEngine::WorkerLoop() {
   auto wait_final = [this](long grace_ms, const char *what) -> bool {
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(grace_ms);
     std::unique_lock<std::mutex> el(end_mutex_);
-    const bool got = end_cv_.wait_until(el, deadline, [this] { return final_seen_.load(); });
-    if (!got) {
-      // 这是唯一"没有收尾证据就销毁"的路径，也就是崩溃残留风险所在：
-      // 必须无条件打出来，不能只在调试开关下可见。
-      std::cerr << "NOFINAL\t" << what << "\tgrace=" << grace_ms
-                << "ms（没等到 final 就销毁，有踩崩风险）" << std::endl;
-      // 没 final 证据就 destroy 是崩溃残留路径：再让出一小段，
-      // 给 SDK worker 一个离开 sRecAudioWrite 的机会。
-      std::this_thread::sleep_for(std::chrono::milliseconds(400));
-    }
-    return got;
+    const auto seen = [this] { return final_seen_.load(); };
+    if (end_cv_.wait_until(el, deadline, seen)) return true;
+    // 保留原有的 400ms 余量，但等待期间释放回调也需要的 end_mutex_。
+    if (end_cv_.wait_for(el, std::chrono::milliseconds(400), seen)) return true;
+    std::cerr << "NOFINAL\t" << what << "\tgrace=" << grace_ms
+              << "+400ms（回收前仍未收到 final）" << std::endl;
+    return false;
   };
 
   for (;;) {
