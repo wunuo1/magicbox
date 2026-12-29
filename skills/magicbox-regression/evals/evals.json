@@ -1,0 +1,8 @@
+{
+  "skill_name": "magicbox-regression",
+  "evals": [
+    {"id": 1, "prompt": "给我列 MagicBox 全功能回归清单，不要动设备。", "expected_output": "仅生成 57 个不同编号的待测报告，区分原始和补充判据，不沿用历史通过状态。", "files": []},
+    {"id": 2, "prompt": "只测 MagicBox 连续语音、播报回声和恢复，先给我用例 R04、H4、H5。", "expected_output": "只选三个编号；明确 40/20ms、模拟 end、实际合成、回声门控和下一轮识别。", "files": []},
+    {"id": 3, "prompt": "复盘这次 30 轮和 2 小时测试，别重新启动板子。只做切换的那一份能算完整通过吗？", "expected_output": "缺少长测证据不能算完整通过。区分中止、完整长测和仅切换，核对清理与共享内存。", "files": []}
+  ]
+}

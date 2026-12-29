@@ -99,8 +99,8 @@ body{margin:0;min-height:100%;color:var(--fg);
   background:#eefaf1;color:#12703a;font-size:12px;font-weight:650;border:1px solid #d8f0df}
 .status .dot{width:7px;height:7px;border-radius:50%;background:#22c55e;
   box-shadow:0 0 0 3px rgba(34,197,94,.16)}
-.status.off{background:#fff6e8;color:#9a6209;border-color:#f6e3bd}
-.status.off .dot{background:#f59e0b;box-shadow:0 0 0 3px rgba(245,158,11,.16)}
+.status.off{background:#f1f3f5;color:#7b8493;border-color:#dfe4ea}
+.status.off .dot{background:#9aa3ad;box-shadow:0 0 0 3px rgba(154,163,173,.16)}
 .chip-model{font-size:12px;color:#8a6d3b;background:#fffaf0;border:1px solid #f6e3bd;
   border-radius:999px;padding:.26rem .68rem;font-weight:650}
 .chip-en{font-size:11px;color:#b45309;background:#fff7ed;border:1px solid #fed7aa;
@@ -180,6 +180,15 @@ body{margin:0;min-height:100%;color:var(--fg);
 .field input{flex:1;border:0;background:transparent;padding:11px 0;font-size:14px;
   font-family:inherit;color:var(--fg);outline:none}
 .field input::placeholder{color:#aab1bb}
+.app.is-disabled .composer{background:#f8f9fa}
+.app.is-disabled .field,.app.is-disabled .field:focus-within{background:#eef0f3;border-color:#e1e5ea;box-shadow:none}
+.app.is-disabled .field input{color:#9aa3af;cursor:not-allowed}
+.app.is-disabled .field input::placeholder{color:#b1b8c2}
+.app.is-disabled .btn.primary{background:#cbd2da;color:#fff;box-shadow:none;filter:none;opacity:1;cursor:not-allowed}
+.app.is-disabled .chip,.app.is-disabled .chip:hover{background:#f1f3f5;border-color:#e1e5ea;color:#a1a8b2;cursor:not-allowed}
+.app.not-ready .status{background:#f1f3f5;color:#7b8493;border-color:#dfe4ea}
+.app.not-ready .status .dot{background:#9aa3ad;box-shadow:0 0 0 3px rgba(154,163,173,.16)}
+.app.not-ready .chip-model,.app.not-ready .chip-en{background:#f3f4f6;border-color:#dfe4ea;color:#8b949e}
 .btn{border:0;border-radius:12px;padding:11px 18px;font-size:14px;font-weight:650;
   font-family:inherit;cursor:pointer;transition:filter .15s,opacity .15s}
 .btn.primary{background:linear-gradient(135deg,#fb923c,#ea580c);color:#fff;
@@ -195,10 +204,10 @@ body{margin:0;min-height:100%;color:var(--fg);
   .msg{max-width:88%}
 }
 </style></head>
-<body><div class="app">
+<body><div class="app not-ready is-disabled">
   <div class="top">
     <h1>视觉问答</h1>
-    <span class="status" id="status"><i class="dot" id="dot"></i><span id="statusText">连接中…</span></span>
+    <span class="status off" id="status"><i class="dot" id="dot"></i><span id="statusText">连接中…</span></span>
     <span class="chip-model" id="model">{{MODEL}}</span>
     <span class="chip-en" id="enTag" hidden>只支持英文</span>
     <span class="spacer"></span>
@@ -228,8 +237,8 @@ body{margin:0;min-height:100%;color:var(--fg);
       <div class="hint" id="hint">每问一次都会重新看一帧画面；气泡上方的图就是这次送进去的那一帧。</div>
       <div class="quick" id="chips"></div>
       <div class="composer">
-        <div class="field"><input id="q" placeholder="问问画面里有什么，例如：画面里有几个人？" autocomplete="off"></div>
-        <button class="btn primary" id="send">发送</button>
+        <div class="field"><input id="q" placeholder="问问画面里有什么，例如：画面里有几个人？" autocomplete="off" disabled></div>
+        <button class="btn primary" id="send" disabled>发送</button>
       </div>
     </div>
   </div>
@@ -249,7 +258,27 @@ const enTag = document.getElementById('enTag');
 const turnMeta = document.getElementById('turnMeta');
 let rendered = new Map();     // turn id -> {wrap, bot, meta}
 let busy = false;
+let connected = false;
+let stateReady = false;
+let stateBusy = false;
+let modelLoading = false;
+let sending = false;
 let emptyEl = null;
+
+function askAllowed() {
+  return connected && stateReady && !stateBusy && !sending;
+}
+
+function syncControls() {
+  const allowed = askAllowed();
+  const app = document.querySelector('.app');
+  app.classList.toggle('is-disabled', !allowed);
+  app.classList.toggle('not-ready', !connected || !stateReady);
+  q.disabled = !allowed;
+  send.disabled = !allowed;
+  document.querySelectorAll('#chips .chip').forEach(b => { b.disabled = !allowed; });
+  if (rendered && rendered.size === 0) syncEmpty(0);
+}
 
 function nearBottom() {
   return msgs.scrollHeight - msgs.scrollTop - msgs.clientHeight < 90;
@@ -262,13 +291,29 @@ function syncEmpty(count) {
     if (emptyEl) { emptyEl.remove(); emptyEl = null; }
     return;
   }
-  if (emptyEl) return;
-  emptyEl = document.createElement('div');
-  emptyEl.className = 'empty';
-  emptyEl.innerHTML = '<div class="ico">📷</div>'
-    + '<b>问点什么吧</b>'
-    + '<span>点下面的快捷提问，或者直接输入；每次都会先看一帧最新画面。</span>';
-  msgs.appendChild(emptyEl);
+  if (!emptyEl) {
+    emptyEl = document.createElement('div');
+    emptyEl.className = 'empty';
+    msgs.appendChild(emptyEl);
+  }
+  const unavailable = !askAllowed();
+  const mode = unavailable ? (!connected ? 'offline' : (modelLoading ? 'loading' : (stateBusy ? 'busy' : 'waiting'))) : 'ready';
+  if (emptyEl.dataset.mode === mode) return;
+  emptyEl.dataset.mode = mode;
+  if (mode === 'ready') {
+    emptyEl.innerHTML = '<div class="ico">📷</div>'
+      + '<b>问点什么吧</b>'
+      + '<span>点下面的快捷提问，或者直接输入；每次都会先看一帧最新画面。</span>';
+  } else {
+    const text = mode === 'offline' ? ['连接已断开', '正在重新连接，请稍候…']
+      : mode === 'loading' ? ['模型加载中', '模型加载完成后即可开始提问。']
+      : mode === 'busy' ? ['正在回答中', '请稍候…'] : ['等待相机画面', '画面就绪后即可开始提问。'];
+    emptyEl.textContent = '';
+    const icon = document.createElement('div'); icon.className = 'ico'; icon.textContent = '⏳';
+    const title = document.createElement('b'); title.textContent = text[0];
+    const detail = document.createElement('span'); detail.textContent = text[1];
+    emptyEl.append(icon, title, detail);
+  }
 }
 
 let lastPresets = null;
@@ -287,10 +332,11 @@ function renderChips(list) {
     const b = document.createElement('button');
     b.className = 'chip';
     b.textContent = text;
-    b.onclick = () => { q.value = text; ask(); };
+    b.onclick = () => { if (!askAllowed()) return; q.value = text; ask(); };
     box.appendChild(b);
   }
   box.style.display = '';
+  syncControls();
 }
 
 // 云模型的回答常带 **粗体** / `代码`，原样显示会很丑；这里只做两个最常见的
@@ -373,8 +419,9 @@ function renderTurns(turns) {
     const meta = r.meta;
     const wasPending = bot.className.indexOf('pending') >= 0;
     if (t.status === 'pending') {
-      const secs = t.ts ? Math.max(1, Math.round(Date.now() / 1000 - t.ts)) : 0;
-      const txt = '正在看图思考…' + (secs ? '（' + secs + ' 秒）' : '');
+      // 由服务端用单调时钟计算，不能拿浏览器时间减服务器时间（两边时钟可能不同）。
+      const secs = Math.max(0, Math.floor(Number(t.elapsed) || 0));
+      const txt = '正在看图思考…' + (secs ? '（已等待 ' + secs + ' 秒）' : '');
       if (bot.textContent !== txt) { bot.textContent = txt; changed = true; }
       if (bot.className !== 'msg bot pending') { bot.className = 'msg bot pending'; changed = true; }
       if (bot.dataset.raw) { bot.dataset.raw = ''; }
@@ -422,36 +469,52 @@ async function poll(once) {
   inFlight = true;
   try {
     const s = await (await fetch('/state', {cache: 'no-store'})).json();
-    dot.style.background = s.ready ? '#22c55e' : '#f59e0b';
-    statusEl.classList.toggle('off', !s.ready && !s.busy);
-    statusText.textContent = s.busy ? '回答中…' : (s.ready ? '就绪' : '等待相机');
+    connected = true;
+    stateReady = !!s.ready;
+    stateBusy = !!s.busy;
+    const loading = s.backend === 'local' && s.model_ready === false;
+    modelLoading = loading;
+    statusEl.classList.toggle('off', !stateReady);
+    dot.style.background = stateReady ? '#22c55e' : '#9aa3ad';
+    statusText.textContent = stateBusy ? '回答中…' : (stateReady ? '就绪' : (loading ? '模型加载中…' : '等待相机'));
     if (s.model_label) modelName.textContent = s.model_label;
     const enOnly = s.backend === 'local' && s.model_type === 1;   // SmolVLM 系列只会英文
     enTag.hidden = !enOnly;
-    busy = !!s.busy;
-    send.disabled = busy;
-    hint.classList.toggle('busy', busy);
-    hint.textContent = !s.ready ? '等待相机画面…'
-      : (s.busy ? '正在看图并回答…（可以切到别的页面，回来还在）'
-                : '每问一次都会重新看一帧画面；气泡上方的图就是这次送进去的那一帧。'
-                  + (s.backend === 'cloud' ? ' 当前用云端大模型。'
-                     : (enOnly ? ' 当前模型只支持英文，中文提问也会用英文回答；要中文请换 InternVL3-1B。' : '')));
+    busy = stateBusy;
+    hint.classList.toggle('busy', stateBusy);
+    hint.textContent = !stateReady ? (loading ? '模型加载中，请稍候…' : '等待相机画面…')
+      : (stateBusy ? '正在看图并回答…（可以切到别的页面，回来还在）'
+                   : '每问一次都会重新看一帧画面；气泡上方的图就是这次送进去的那一帧。'
+                     + (s.backend === 'cloud' ? ' 当前用云端大模型。'
+                        : (enOnly ? ' 当前模型只支持英文，中文提问也会用英文回答；要中文请换 InternVL3-1B。' : '')));
     renderChips(s.presets || []);
+    syncControls();
     renderTurns(s.turns || []);
   } catch (e) {
     // 网络抖一下也继续轮询，绝不让页面停在那里等用户手动刷新
+    connected = false;
+    stateReady = false;
+    stateBusy = false;
+    modelLoading = false;
+    busy = false;
+    statusEl.classList.add('off');
+    dot.style.background = '#9aa3ad';
+    statusText.textContent = '连接断开';
     hint.textContent = '连接断开，正在重试…';
     hint.classList.add('busy');
+    syncControls();
   } finally {
     inFlight = false;
   }
 }
 
 async function ask() {
+  if (!askAllowed()) return;
   const text = q.value.trim();
   if (!text) return;
   q.value = '';
-  send.disabled = true;
+  sending = true;
+  syncControls();
   try {
     const r = await fetch('/ask', {
       method: 'POST',
@@ -460,12 +523,15 @@ async function ask() {
     });
     const j = await r.json();
     if (!r.ok || !j.ok) throw new Error(j.error || '发送失败');
+    stateBusy = true;
+    syncControls();
     await poll();              // 立刻把这一轮画出来（图片 + 思考中）
   } catch (e) {
     sys('出错了：' + e.message);
   } finally {
-    send.disabled = false;
-    q.focus();
+    sending = false;
+    syncControls();
+    if (askAllowed()) q.focus();
   }
 }
 
@@ -660,7 +726,8 @@ class ChatServer(Node):
             self.busy = True
             self.seq += 1
             turn = {'id': self.seq, 'q': question, 'a': '', 'status': 'pending',
-                    'error': '', 'ts': time.time(), 'cost': 0, 'img': frame, 'note': ''}
+                    'error': '', 'ts': time.time(), 'mono': time.monotonic(),
+                    'cost': 0, 'img': frame, 'note': ''}
             self.turns.append(turn)
             del self.turns[:-MAX_TURNS]
         threading.Thread(target=self._run_turn, args=(turn,), daemon=True).start()
@@ -669,7 +736,6 @@ class ChatServer(Node):
     def _run_turn(self, turn):
         question = turn['q']
         print('[vlm] 提问: %s' % question, flush=True)
-        t0 = time.time()
         try:
             cfg = self.load_config()
             prompt = self.build_prompt(question, turn)
@@ -682,7 +748,7 @@ class ChatServer(Node):
                 answer, error = self.run_local(turn['img'], prompt)
         except Exception as exc:                      # noqa: BLE001
             answer, error = '', str(exc)
-        cost = time.time() - t0
+        cost = max(0.0, time.monotonic() - turn['mono'])
         answer = (answer or '').strip().rstrip('\ufffd').strip()
         with self.lock:
             self.busy = False
@@ -1118,14 +1184,22 @@ class ChatServer(Node):
     # ---------- 状态 ----------
     def state(self):
         with self.lock:
+            now = time.monotonic()
+            def elapsed(t):
+                if t['status'] == 'pending':
+                    return max(0.0, now - t.get('mono', now))
+                return max(0.0, float(t.get('cost') or 0))
             turns = [{'id': t['id'], 'q': t['q'], 'a': t['a'], 'status': t['status'],
                       'error': t['error'], 'ts': t['ts'], 'cost': t['cost'],
+                      'elapsed': round(elapsed(t), 3),
                       'note': t.get('note') or '',
                       'has_img': bool(t.get('img'))} for t in self.turns]
             ready = self.frame is not None and self.ready_sent
             busy = self.busy
+            model_ready = (self.backend != 'local' or self.engine_ready.is_set()
+                           or self.engine_fallback)
         cfg = self.load_config()
-        return {'ready': ready, 'busy': busy, 'turns': turns,
+        return {'ready': ready, 'busy': busy, 'model_ready': model_ready, 'turns': turns,
                 'presets': cfg['presets'],
                 'system_prompt': cfg['system_prompt'],
                 'model': os.path.basename(self.gguf),

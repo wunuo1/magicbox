@@ -9,7 +9,7 @@
     /api/config      GET 读配置 / POST 存配置（launch/web/config.json）
     /api/logs        journalctl -u <unit> -n <lines>（支持"清空"标记）
     /api/stats       CPU / BPU / 内存 / 温度 快照（1 秒缓存）
-    /api/stats/history  CPU / BPU / 内存 的历史采样（后台每 2 秒一个点，只留最近 ~1 分钟）
+    /api/stats/history  CPU / BPU / 内存 的历史采样（后台每 1 秒一个点，只留最近 ~90 秒，附带相对 age）
     /api/services    两个 unit 的 active 状态
     /api/action      对 controller / web 做 start|stop|restart
     /api/wifi/*      无线网络：status 状态 / scan 扫描 / connect 连接 / disconnect 断开 /
@@ -1112,6 +1112,9 @@ def _mon_sampler():
             cur = _cpu_times()
             rec = {
                 "t": round(time.time(), 1),
+                # 用单调时钟记录采样时刻，接口下发相对 age，避免浏览器与板端
+                # 系统时间不一致（或校时跳变）时把历史点全部筛掉。
+                "mono": time.monotonic(),
                 "cpu": _pct(prev[0], cur[0]),
                 "bpu": _bpu_peak(_MON_INTERVAL + 0.3),
                 "mem": _meminfo()["percent"],
@@ -1136,8 +1139,15 @@ def mon_history(limit=90):
         limit = max(1, min(int(limit), _MON_HIST.maxlen))
     except (TypeError, ValueError):
         limit = 90
+    now_mono = time.monotonic()
     with _MON_LOCK:
-        pts = list(_MON_HIST)[-limit:]
+        raw = list(_MON_HIST)[-limit:]
+    pts = []
+    for rec in raw:
+        point = dict(rec)
+        sampled_mono = point.pop("mono", now_mono)
+        point["age"] = round(max(0.0, now_mono - sampled_mono), 3)
+        pts.append(point)
     return {"ok": True, "interval": _MON_INTERVAL, "points": pts,
             "span": round(pts[-1]["t"] - pts[0]["t"], 1) if len(pts) > 1 else 0}
 

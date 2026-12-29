@@ -1057,9 +1057,27 @@ void HBAudioIo::OnKeyword(const std::string &word) {
   speech_engine::Instance()->flush();
   speech_agent_asr_.Reset();
   SetThinkLamp(false);
+  const bool wake_hit = word != "结束对话" && word != "停止播放";
 #ifdef USE_LIGHT_CONTROL
   if (!publish_) lamp.set_lamp_effects(LightMode::Breathing);
   else lamp.set_all_same_color(0, 0, 255);
+  if (wake_hit) {
+    // 唤醒词命中：蓝灯快速闪烁两次作为确认（熄灭→蓝色，重复两次），
+    // 常亮蓝色待机时也能看出来。若用户已开口，VAD 会把灯切成思考态，
+    // 这时停止闪烁，不能把思考灯覆盖回待机。
+    RCLCPP_WARN(get_logger(), "[KWS] 唤醒命中 → 蓝灯快速闪烁两次");
+    for (int i = 0; i < 2 && !lamp_thinking_.load(); ++i) {
+      lamp.set_all_same_color(0, 0, 0);
+      std::this_thread::sleep_for(std::chrono::milliseconds(50));
+      if (lamp_thinking_.load()) break;
+      lamp.set_all_same_color(0, 0, 255);
+      std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    if (!lamp_thinking_.load()) {
+      if (!publish_) lamp.set_lamp_effects(LightMode::Breathing);
+      else lamp.set_all_same_color(0, 0, 255);
+    }
+  }
 #endif
   RCLCPP_WARN(get_logger(), "[KWS] %s → %s", word.c_str(), publish_ ? "对话" : "休眠");
 }

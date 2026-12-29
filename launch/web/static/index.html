@@ -2683,16 +2683,21 @@ function monPct(v) {
   return Math.max(0, Math.min(100, Number(v)));
 }
 
+function monNow() {
+  // 只用浏览器内的单调时钟排曲线；服务端历史通过 age 对齐，绝不比较两边系统时间。
+  return performance.now() / 1000;
+}
+
 function monPush(key, v, t) {
   const arr = monHist[key];
-  arr.push({t: t || Date.now() / 1000, v: v});
+  arr.push({t: t || monNow(), v: v});
   if (arr.length > MON_KEEP) arr.splice(0, arr.length - MON_KEEP);
 }
 
 function monLine(id, arr) {
   const el = document.getElementById(id);
   if (!el || !arr.length) { if (el) el.setAttribute('points', ''); return; }
-  const t1 = Date.now() / 1000;
+  const t1 = monNow();
   // 数据不够 1 分钟时按已有跨度铺满，攒够之后就是滚动的 1 分钟窗口
   const t0 = Math.max(t1 - monWin, arr[0].t);
   const span = Math.max(1, t1 - t0);
@@ -2800,9 +2805,11 @@ async function monOpen() {
     const h = await jget('/api/stats/history?limit=' + MON_KEEP);
     const pts = (h && h.points) || [];
     if (pts.length) {
-      monHist.cpu = pts.map(p => ({t: p.t, v: monPct(p.cpu) || 0}));
-      monHist.bpu = pts.map(p => ({t: p.t, v: monPct(p.bpu)}));
-      monHist.mem = pts.map(p => ({t: p.t, v: monPct(p.mem) || 0}));
+      const now = monNow();
+      const at = p => now - Math.max(0, Number(p.age) || 0);
+      monHist.cpu = pts.map(p => ({t: at(p), v: monPct(p.cpu) || 0}));
+      monHist.bpu = pts.map(p => ({t: at(p), v: monPct(p.bpu)}));
+      monHist.mem = pts.map(p => ({t: at(p), v: monPct(p.mem) || 0}));
       monLine('mon-cpu-line', monHist.cpu);
       monLine('mon-bpu-line', monHist.bpu);
       monLine('mon-mem-line', monHist.mem);
@@ -2817,9 +2824,17 @@ function setMonAuto(on) {
   if (on) monTimer = setInterval(refreshStats, 1000);
 }
 
+// 浏览器标签页被挂起或从历史缓存恢复时，刷新期间后台仍在采样；回来重新取历史补齐。
+document.addEventListener('visibilitychange', function () {
+  if (!document.hidden && currentTab === 'monitor') monOpen();
+});
+window.addEventListener('pageshow', function () {
+  if (currentTab === 'monitor') monOpen();
+});
+
 /* ---------------- 标签切换 ---------------- */
 function switchTab(name) {
-  if (currentTab === 'monitor' && name !== 'monitor') monLeftAt = Date.now() / 1000;
+  if (currentTab === 'monitor' && name !== 'monitor') monLeftAt = monNow();
   currentTab = name;
   document.querySelectorAll('.tab-button').forEach(b =>
     b.classList.toggle('active', b.dataset.tab === name));
