@@ -1,0 +1,4 @@
+# Keep regression sources and fixtures in GitHub history, but exclude them from
+# source archives produced by `git archive` / release packaging.
+/tests export-ignore
+/tests/** export-ignore

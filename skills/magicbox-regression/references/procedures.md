@@ -9,8 +9,8 @@
 
 ## 语音（M5、H1–8、W1–2、G3、R04–06、F09–10）
 
-- 先在隔离会话执行 `source /opt/tros/humble/setup.bash && source app/ros_ws/install/local_setup.bash`，设置未占用的非零 `ROS_DOMAIN_ID`、`ROS_LOCALHOST_ONLY=1`，核实 DDS 实现可用。确认板端 SDK、许可证、ASR/TTS、音频设备和 `.bench/asr_turns.py`，确认生产语音已停、非驻留。脚本依赖实际 `/userdata/magicbox/launch` 和可用硬件；其它路径先适配。脚本仅给模拟 LLM 回 `end`，不测真实云延迟。
-- 配对 WAV：16 kHz 单声道有符号 16 位小端，`audio_test/assets/long_5.6s.raw`、1.5 秒数字静音、`short_1.2s.raw`、1.5 秒静音。资产不一定随 Git 分发。原样本长句包含“介绍”“感兴趣”，短句只含“介绍”。生成示例：
+- 先在隔离会话执行 `source /opt/tros/humble/setup.bash && source app/ros_ws/install/local_setup.bash`，设置未占用的非零 `ROS_DOMAIN_ID`、`ROS_LOCALHOST_ONLY=1`，核实 DDS 实现可用。确认板端 SDK、许可证、ASR/TTS、音频设备和 `tests/asr/asr_turns.py`，确认生产语音已停、非驻留。脚本依赖实际 `/userdata/magicbox/launch` 和可用硬件；其它路径先适配。脚本仅给模拟 LLM 回 `end`，不测真实云延迟。
+- 配对 WAV：16 kHz 单声道有符号 16 位小端；`tests/asr/fixtures/paired.wav` 已是 `long_5.6s.raw`、1.5 秒数字静音、`short_1.2s.raw`、1.5 秒静音。原样本长句包含“介绍”“感兴趣”，短句只含“介绍”。如需重拼：
 
 ```bash
 python3 - "$RUN/pair.wav" <<'PY'
@@ -18,14 +18,14 @@ import pathlib,sys,wave
 with wave.open(sys.argv[1],'wb') as w:
     w.setparams((1,2,16000,0,'NONE','not compressed'))
     for name,n in [('long_5.6s',179200),('short_1.2s',38400)]:
-        b=pathlib.Path('audio_test/assets',name+'.raw').read_bytes()
+        b=pathlib.Path('tests/asr/fixtures',name+'.raw').read_bytes()
         if len(b)!=n: raise ValueError('核对原始素材')
         w.writeframes(b+bytes(48000))
 PY
 # 仅在以上成功、环境和资产确认为原样本后执行。两档串行，不并行。
 for ms in 40 20; do
   MB_ASR_SELFTEST_SLEEP_MS=$ms VTN_REGRESSION_LOG="$RUN/asr-$ms.log" \
-    python3 .bench/asr_turns.py "$RUN/pair.wav" 0 >"$RUN/asr-$ms.out" 2>&1 || break
+    python3 tests/asr/asr_turns.py "$RUN/pair.wav" 0 >"$RUN/asr-$ms.out" 2>&1 || break
 done
 ```
 
@@ -52,6 +52,6 @@ done
 
 ## 长测与恢复（S01、S02）
 
-- 仅在用户选择长测且可独占时，记录临时作业、停止方法和最大时长；优先使用已有并已审核的板端运行器。以往 `/userdata/mb50/endurance.py`、`verify-switch.py` 是历史夹具，并非随技能交付的自动执行器。先读源码，确保不覆盖旧目录；没有运行器时按下列协议实现，禁止执行未经核对的旧脚本。
+- 仅在用户选择长测且可独占时，记录临时作业、停止方法和最大时长；先读 `tests/stability/README.md` 和源码，使用 `tests/stability/endurance.py`（30 轮 + 7200 秒）或 `tests/stability/verify_switch.py`（仅 30 轮切换），产物由 `MAGICBOX_TEST_ARTIFACTS` 指定且不得覆盖旧目录；没有合适运行器时按下列协议实现，禁止执行未经核对的旧脚本。
 - 30 轮，每轮 `stereo → yolo → vlm → game`，记录 `request` 到 `ready` 的秒数、卡片状态、实际话题/页面、重试和空闲前后指标。稳定输出检测与轮换分开：先停止回 idle，再独立启动 YOLO，首条 `/hobot_dnn_detection` 起按 monotonic 计满 7200 秒，30 秒一窗，记频率、最大消息间隔、温度、可用内存、共享内存、PID、RSS、FD。不存图。历史保护线：温度 ≥85℃、可用内存 ≤500 MiB、共享内存余量 ≤600 MiB、消息中断 >10 秒或模式被接管时停测。异常先记录，再释放自己持有的资源。
 - 证据格式为每行一个 JSON 对象，公共字段 `kind,elapsed,time`，事件依次为 `sample(tag=baseline)`、每轮四对 `request/ready(cycle,mode,seconds仅ready)`、`cycle_done(cycle)`、`sample(tag=idle_after_switches)`、`switches_complete(rounds,ready)`，完整长测另有 `request/ready(cycle=31,mode=yolo)`、`soak_start`、多条 `sample(tag=soak)` 和 `rate(duration,count,hz,max_gap)`、`soak_complete(duration,messages,max_gap)`。最终 `sample(tag=final)`、`cleanup(idle,config_unchanged,rounds)`。样本含 `temps`、`available`、`shm_free`、`controller`/`web`（PID、FD、RSS KiB）。任何 `failure` 保留。记录不全不能补造。对比同状态下的共享内存差额，区分图像池、传输段、端口、锁，禁止全局删除。重试成功独立于首试成功。S02 在备用镜像上验证干净安装、缺依赖/模型提示和重启持久化。

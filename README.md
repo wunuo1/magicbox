@@ -32,8 +32,9 @@ app/
     gesture_game_web/       手势小游戏（:8088 / ws :8765）
 config/                     小体积文本配置（YOLO workconfig、类别表等）；模型不入库
 voice/                      开机提示音
-docs/                       界面截图
-.bench/                     压测脚本
+docs/                       报告、界面截图
+tests/                      回归测试代码包与合成音频固件（唯一测试入口）
+.bench/                     历史性能压测脚本（不属于 tests 回归套件）
 ```
 
 ## 运行环境

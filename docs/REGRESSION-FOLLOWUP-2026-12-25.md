@@ -14,7 +14,7 @@ RDK X5，TROS Humble，`audio_io` + `asr_worker`，与控制器隔离的 ROS 域
 | 第一版 | 20 条，交替正确 | 13 条，发生积压丢帧 | `trial1-40.log`、`trial1-20.log` |
 | 第二版 | 20 条，官方引擎 20 句 | 20 条，官方引擎 10 句、积压时内置 SenseVoice 10 句 | `trial2-40.log`、`trial2-20.log` |
 
-第二版两档各 10 对顺序正确，归一化标点和空白后内容一致。无 NOFINAL、FINALTIMEOUT、进程崩溃或会话冲突，VAD 心跳记录的最大 drop 为 0。两倍速是组合方案，不表示官方 SDK 单独可跑两倍实时。测试入口见 [asr_turns.py](../.bench/asr_turns.py)；请在独立域、板子空闲、设置私有 `VTN_REGRESSION_LOG` 后运行，输入须使用上面的固定配对 WAV。
+第二版两档各 10 对顺序正确，归一化标点和空白后内容一致。无 NOFINAL、FINALTIMEOUT、进程崩溃或会话冲突，VAD 心跳记录的最大 drop 为 0。两倍速是组合方案，不表示官方 SDK 单独可跑两倍实时。测试入口见 [asr_turns.py](../tests/asr/asr_turns.py)；请在独立域、板子空闲、设置私有 `VTN_REGRESSION_LOG` 后运行，输入须使用上面的固定配对 WAV。
 
 ### 修复依据
 
